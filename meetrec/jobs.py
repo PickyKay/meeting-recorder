@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -35,6 +36,7 @@ SEGMENTS = "segments.json"
 TRANSCRIPT = "transcript.txt"
 
 PROCESSABLE = ("recorded", "compressed", "transcribed", "sent")
+INBOX_LABEL_EVERY_SEC = 600  # 팀원이 보낸 전사문에 라벨 붙이기 (Gmail 연결 시)
 STEP_LABEL = {
     "recorded": "준비 중",
     "compressed": "전사 중",
@@ -170,6 +172,7 @@ class Worker(threading.Thread):
         self.model_download = None  # app이 넣어 준다 (처음 실행 때 모델 내려받기)
         self._paused = threading.Event()  # 설정돼 있으면 처리를 멈춘다 (노트북을 닫았을 때)
         self.pause_reason = ""
+        self._inbox_at = 0.0  # 받은 전사문 라벨 정리를 마지막으로 한 때 (monotonic)
 
     # ---- 외부에서 호출 ----
     def wake(self) -> None:
@@ -256,6 +259,7 @@ class Worker(threading.Thread):
                 continue
             job = self._next_job()
             if job is None:
+                self._label_inbox()
                 self._wake.wait(timeout=min(self._seconds_until_next_retry(), 300.0))
                 self._wake.clear()
                 continue
@@ -263,6 +267,23 @@ class Worker(threading.Thread):
             self.current = None
             self.current_id = None
             self._changed()
+
+    def _label_inbox(self, every: float = INBOX_LABEL_EVERY_SEC) -> None:
+        """할 일이 없을 때 가끔(기본 10분): 팀원이 보낸 전사문에도 라벨을 붙인다. Gmail을 연결했을 때만."""
+        now = time.monotonic()
+        if self._inbox_at and now - self._inbox_at < every:
+            return
+        self._inbox_at = now
+        try:
+            cfg = load_config()
+            if "gmail" not in output.resolve_delivery(cfg):
+                return
+            svc = gmail_service(get_credentials(interactive=False))
+            mailer.label_received(svc, cfg["labels"]["root"])
+        except AuthRequired:
+            pass
+        except Exception as e:  # 네트워크 끊김 등: 다음 차례에 다시
+            log.info("받은 전사문 라벨 정리 건너뜀: %s", e)
 
     def _changed(self) -> None:
         try:
@@ -421,9 +442,11 @@ class Worker(threading.Thread):
         # 보내는 사람은 항상 연결된 계정, 받는 사람은 설정의 my_email(비어 있으면 연결된 계정)
         my_email = job.data.get("account") or mailer.my_address(svc)
         job.data["account"] = my_email
-        # 받는 사람: 녹음할 때 콘솔에서 고른 주소(기본 받는 메일) → 설정의 my_email → 연결된 계정
-        to_email = job.data.get("recipients") or [(cfg.get("my_email") or "").strip() or my_email]
-        job.data["recipients"] = to_email
+        # 받는 사람: 녹음할 때 콘솔에서 고른 주소·그룹(기본 받는 메일) → 설정의 my_email → 연결된 계정
+        fallback = [(cfg.get("my_email") or "").strip() or my_email]
+        chosen = job.data.get("recipients") or fallback
+        job.data["recipients"] = chosen
+        to_email = prefs.expand_recipients(chosen) or fallback  # '#채널' 그룹은 멤버 주소로 펼침
         # 외부 미팅이면 팀 계정에도 (설정에서 끄거나 녹음 중에 이번 미팅만 뺄 수 있음). 재시도 중에 바뀌지 않게 처음 정한 값을 쓴다
         if "team_email" not in job.data:
             job.data["team_email"] = prefs.team_recipient(
@@ -442,6 +465,10 @@ class Worker(threading.Thread):
             sub = labels.classify(job.data["meeting"], cfg, my_email, learned)
             labels.save_learned(LEARNED_LABELS_PATH, learned)
             label_names = labels.full_label_names(sub, cfg)
+        groups = [g for g in chosen if str(g).startswith("#")]
+        if not job.data.get("label_names"):  # '#team-room'으로 보내면 '미팅녹취/team-room'도
+            root = cfg["labels"]["root"]
+            label_names = list(dict.fromkeys([*label_names, *(mailer.group_label(root, g) for g in groups)]))
         job.data["label_names"] = label_names
         label_map = mailer.ensure_labels(svc, label_names)
         label_ids = list(dict.fromkeys(label_map.values()))
@@ -484,6 +511,7 @@ class Worker(threading.Thread):
                         transcript_filename=f"{stem}_전사문.txt",
                         transcript_text=transcript_text,
                         label_names=label_names,
+                        groups=groups,
                     )
                     size = mailer.attachment_size(msg)
                     if size > max_bytes:

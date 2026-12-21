@@ -55,3 +55,19 @@ def test_audio_choice_per_mode_and_legacy():
     assert prefs.last_mode() == "online"
     prefs.set_last_mode("inperson")
     assert prefs.last_mode() == "inperson"
+
+
+def test_recipient_groups_select_and_expand():
+    g = prefs.add_group_text("#Team-Room a@example.com, b@example.com; me@example.com bad")
+    assert g == {"name": "#team-room", "emails": ["a@example.com", "b@example.com", "me@example.com"]}
+    assert prefs.add_group_text("#빈그룹") is None and prefs.set_group("no spaces allowed", ["a@example.com"]) is None
+    assert prefs.is_recipient("#team-room") and not prefs.is_recipient("#unknown")
+    # 기본 선택에 그룹을 넣을 수 있고, 주소 목록(known)에는 멤버가 섞이지 않는다
+    prefs.set_default_recipients(["me@example.com", "#team-room", "#unknown"])
+    known, selected = prefs.recipients("me@example.com")
+    assert known == ["me@example.com"] and selected == ["me@example.com", "#team-room"]
+    # 보낼 때는 멤버 주소로 펼치고 중복은 한 번만
+    assert prefs.expand_recipients(selected) == ["me@example.com", "a@example.com", "b@example.com"]
+    # 그룹을 지우면 선택에서도 빠진다
+    prefs.remove_recipient("#team-room")
+    assert prefs.groups() == [] and prefs.recipients("me@example.com")[1] == ["me@example.com"]

@@ -61,24 +61,95 @@ def save(data: dict) -> None:
 
 
 def recipients(account: str) -> tuple[list[str], list[str]]:
-    """(알고 있는 주소들, 기본으로 선택된 주소들). 처음엔 연결된 계정 하나."""
+    """(알고 있는 주소들, 기본으로 선택된 주소·그룹들). 처음엔 연결된 계정 하나.
+
+    선택에는 메일 주소 말고 '#채널' 그룹 이름도 들어갈 수 있다 (보낼 때 멤버 주소로 펼침).
+    """
     data = load()
     known = [e for e in data["recipients_known"] if valid_email(e)]
     if account and account not in known:
         known.insert(0, account)
-    selected = [e for e in data["recipients_default"] if e in known] or ([account] if account else [])
+    names = {g["name"] for g in _groups(data)}
+    selected = [e for e in data["recipients_default"] if e in known or e in names] or ([account] if account else [])
     return known, selected
 
 
 def set_default_recipients(selected: list[str]) -> list[str]:
     data = load()
-    selected = [e.lower() for e in selected if valid_email(e)]
+    names = {g["name"] for g in _groups(data)}
+    selected = [e.lower() for e in selected if valid_email(e) or e.lower() in names]
     for e in selected:
-        if e not in data["recipients_known"]:
+        if valid_email(e) and e not in data["recipients_known"]:
             data["recipients_known"].append(e)
     data["recipients_default"] = selected
     save(data)
     return selected
+
+
+# ---------------------------------------------------------------- 받는 사람 그룹 (슬랙 채널 단위)
+
+_GROUP_RE = re.compile(r"^#[\w.\-가-힣]{1,60}$")
+
+
+def group_name(s: str) -> str:
+    """'#채널' 형식으로 맞춘 그룹 이름. 형식이 아니면 ""."""
+    s = (s or "").strip().lower()
+    if s and not s.startswith("#"):
+        s = "#" + s
+    return s if _GROUP_RE.match(s) else ""
+
+
+def _groups(data: dict) -> list[dict]:
+    out = []
+    for g in data.get("recipient_groups") or []:
+        name = group_name(str(g.get("name") or ""))
+        emails = [e.lower() for e in g.get("emails") or [] if valid_email(e)]
+        if name and emails:
+            out.append({"name": name, "emails": list(dict.fromkeys(emails))})
+    return out
+
+
+def groups() -> list[dict]:
+    """[{"name": "#채널", "emails": [...]}] — 한 번에 고르는 받는 사람 묶음."""
+    return _groups(load())
+
+
+def set_group(name: str, emails: list[str]) -> dict | None:
+    """그룹을 만들거나 멤버를 통째로 바꾼다. 이름이나 주소가 맞지 않으면 None."""
+    name = group_name(name)
+    emails = [e.lower() for e in emails if valid_email(e)]
+    if not name or not emails:
+        return None
+    data = load()
+    rest = [g for g in data.get("recipient_groups") or [] if group_name(str(g.get("name") or "")) != name]
+    g = {"name": name, "emails": list(dict.fromkeys(emails))}
+    data["recipient_groups"] = rest + [g]
+    save(data)
+    return g
+
+
+def add_group_text(text: str) -> dict | None:
+    """'#채널 a@x.com, b@y.com …' 한 줄(받는 메일 칸에 붙여 넣은 값)로 그룹을 저장한다."""
+    head, _, rest = (text or "").strip().partition(" ")
+    return set_group(head, parse_emails(rest))
+
+
+def is_recipient(token: str) -> bool:
+    """메일 주소이거나 저장된 그룹 이름인지."""
+    token = (token or "").strip().lower()
+    return valid_email(token) or token in {g["name"] for g in groups()}
+
+
+def expand_recipients(tokens: list[str] | None) -> list[str]:
+    """선택(주소·그룹 섞임)을 실제로 보낼 주소 목록으로 펼친다. 중복은 한 번만."""
+    members = {g["name"]: g["emails"] for g in groups()}
+    out: list[str] = []
+    for t in tokens or []:
+        t = (t or "").strip().lower()
+        for e in members.get(t, []) if t.startswith("#") else [t]:
+            if valid_email(e) and e not in out:
+                out.append(e)
+    return out
 
 
 def add_recipient(email: str) -> bool:
@@ -128,9 +199,13 @@ def team_recipient(meeting: dict | None, cfg: dict, my_email: str, choice: bool 
 
 
 def remove_recipient(email: str) -> None:
+    """주소나 그룹을 목록에서 지운다."""
     data = load()
     data["recipients_known"] = [e for e in data["recipients_known"] if e != email]
     data["recipients_default"] = [e for e in data["recipients_default"] if e != email]
+    if email.startswith("#"):
+        data["recipient_groups"] = [g for g in data.get("recipient_groups") or []
+                                    if group_name(str(g.get("name") or "")) != email]
     save(data)
 
 

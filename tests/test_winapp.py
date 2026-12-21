@@ -125,6 +125,20 @@ def test_team_messages(app):
     assert app.console_state()["recording"]["team"]["on"] is True
 
 
+
+def test_group_recipient_from_console(app):
+    app._handle_console({"action": "add_recipient", "email": "#team-room a@example.com, b@example.com"})
+    r = app.console_state()["recipients"]
+    assert r["groups"] == [{"name": "#team-room", "emails": ["a@example.com", "b@example.com"]}]
+    app._handle_console({"action": "add_recipient", "email": "me@example.com"})
+    app._handle_console({"action": "toggle_recipient", "email": "#team-room", "on": True})
+    assert prefs.recipients("")[1] == ["me@example.com", "#team-room"]
+    # 녹음 중에는 이번 미팅에만: 그룹을 빼도 기본 선택은 그대로
+    app.start_recording(meeting=winapp.manual_meeting("주간 회의"), mode="inperson")
+    app._handle_console({"action": "toggle_recipient", "email": "#team-room", "on": False})
+    assert "#team-room" not in app.job.data["recipients"] and "#team-room" in prefs.recipients("")[1]
+    assert "#team-room" not in app.console_state()["recipients"]["known"]
+
 def test_open_path_only_inside_output(app, monkeypatch, tmp_path):
     opened = []
     monkeypatch.setattr(winapp.osutil, "open_path", lambda p: opened.append(str(p)))

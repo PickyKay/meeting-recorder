@@ -1,4 +1,4 @@
-﻿; 윈도우 설치 파일: ISCC /DAppVersion=1.3.0 packaging\windows\installer.iss
+﻿; 윈도우 설치 파일: ISCC /DAppVersion=1.4.0 packaging\windows\installer.iss
 ;   → build\MeetingRecorder-Setup-<버전>.exe
 ; 관리자 권한 없이 사용자 폴더(%LOCALAPPDATA%\Programs\MeetingRecorder)에 설치한다.
 

@@ -570,7 +570,7 @@ class WinApp:
             meeting = self.job.data.get("meeting")
             job_recipients = self.job.data.get("recipients") or selected
             for e in job_recipients:
-                if e not in known:
+                if e not in known and not e.startswith("#"):
                     known.append(e)
             selected = job_recipients
             source_label = {"calendar": "캘린더 일정", "console": "콘솔에서 만든 미팅", "manual": "직접 입력"}
@@ -640,7 +640,7 @@ class WinApp:
             "recording": recording,
             "processing": f"{s['current'][0]} · {s['current'][1]}" if s["current"] else "",
             "meetings": {"events": events, "events_note": self._events_note, "console": console_meetings},
-            "recipients": {"known": known, "selected": selected},
+            "recipients": {"known": known, "selected": selected, "groups": prefs.groups()},
             "team": dict(zip(("email", "enabled"), prefs.team())),
             "jobs": self._job_rows(),
             "failing": s["failing"],
@@ -715,7 +715,11 @@ class WinApp:
             prefs.delete_meeting(str(msg.get("id") or ""))
         elif action in ("toggle_recipient", "add_recipient"):
             email = str(msg.get("email") or "").strip().lower()
-            if not prefs.valid_email(email):
+            if action == "add_recipient" and email.startswith("#"):  # '#채널 a@x, b@y' → 그룹 저장
+                g = prefs.add_group_text(email)
+                self._toast = f"{g['name']} 그룹 저장 ({len(g['emails'])}명)" if g \
+                    else "'#채널이름' 뒤에 메일 주소들을 붙여 넣어 주세요"
+            elif not prefs.is_recipient(email):
                 self._toast = "메일 주소 형식이 아니에요"
             else:
                 prefs.add_recipient(email)

@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from datetime import datetime
+from urllib.parse import quote, unquote
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
@@ -15,6 +16,8 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
 log = logging.getLogger(__name__)
+
+GROUP_HEADER = "X-Meeting-Recorder-Group"  # 받는 쪽 앱이 '미팅녹취/그룹' 라벨을 붙이는 표시
 
 _WEEKDAYS = "월화수목금토일"
 _RESPONSE_KO = {"accepted": "수락", "declined": "거절", "tentative": "미정", "needsAction": "응답 없음"}
@@ -127,6 +130,7 @@ def build_message(
     transcript_filename: str,
     transcript_text: str,
     label_names: list[str],
+    groups: list[str] | tuple[str, ...] = (),
 ) -> EmailMessage:
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = my_email
@@ -134,6 +138,8 @@ def build_message(
         to_email = ", ".join(e for e in to_email if e)
     msg["To"] = to_email or my_email
     msg["Subject"] = subject_for(job, part, total)
+    if groups:  # 한글 그룹명도 헤더에 그대로 들어가도록 퍼센트 인코딩
+        msg[GROUP_HEADER] = ", ".join(quote(g.lstrip("#"), safe="") for g in groups)
 
     info = meeting_info_text(job, label_names)
     token = token_for(job["id"], part, total)
@@ -237,6 +243,41 @@ def ensure_labels(service, names: list[str]) -> dict[str, str]:
                 }
         out[n] = existing[key]
     return {n: out[n] for n in names}
+
+
+def group_label(root: str, group: str) -> str:
+    """'#team-room' → '미팅녹취/team-room'"""
+    return f"{root}/{group.lstrip('#').replace('/', '-')}"
+
+
+def label_received(service, root: str, days: int = 30, limit: int = 50) -> int:
+    """다른 팀원의 앱이 보낸 전사문(받은 메일)에도 '미팅녹취' 라벨과, 그룹으로 받았으면 '미팅녹취/그룹' 라벨을 붙인다.
+
+    보낸 쪽 앱은 자기 메일함에만 라벨을 붙일 수 있어서, 받는 쪽 앱이 자기 메일함을 정리한다.
+    자동 발송 표시(MRJOB)가 있는 메일만 본다. 붙인 메일 수를 돌려준다."""
+    q = f'"MRJOB" subject:"[미팅녹취]" -in:sent -label:{root.replace(" ", "-")} newer_than:{days}d'
+    res = _execute(service.users().messages().list(userId="me", q=q, maxResults=limit))
+    ids = [m["id"] for m in res.get("messages") or []]
+    done = 0
+    cache: dict[tuple[str, ...], list[str]] = {}
+    for mid in ids:
+        m = _execute(
+            service.users().messages().get(userId="me", id=mid, format="metadata", metadataHeaders=[GROUP_HEADER])
+        )
+        headers = {h["name"].lower(): h["value"] for h in (m.get("payload") or {}).get("headers") or []}
+        names = [root] + [
+            group_label(root, unquote(g.strip())) for g in headers.get(GROUP_HEADER.lower(), "").split(",") if g.strip()
+        ]
+        key = tuple(dict.fromkeys(names))
+        if key not in cache:
+            cache[key] = list(dict.fromkeys(ensure_labels(service, list(key)).values()))
+        label_ids = cache[key]
+        if set(label_ids) - set(m.get("labelIds") or []):
+            apply_labels(service, mid, label_ids)
+            done += 1
+    if done:
+        log.info("받은 전사문 %d통에 라벨을 붙였어요", done)
+    return done
 
 
 def apply_labels(service, message_id: str, label_ids: list[str]) -> None:

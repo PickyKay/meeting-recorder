@@ -8,7 +8,7 @@ from email import message_from_bytes, policy
 
 import pytest
 
-from meetrec import jobs, prefs
+from meetrec import jobs, mailer, prefs
 from meetrec.config import load_config
 
 
@@ -72,6 +72,7 @@ class FakeGmail:
                         "to": parsed["To"],
                         "body": parsed.get_body(("plain",)).get_content(),
                         "attachments": [(p.get_filename(), len(p.get_payload(decode=True))) for p in parsed.iter_attachments()],
+                        "headers": {k: str(v) for k, v in parsed.items()},
                     }
                     return {"id": mid}
 
@@ -79,15 +80,25 @@ class FakeGmail:
 
             def list(self, userId, q, maxResults):
                 token = q.split('"')[1]
-                return _Req(
-                    lambda: {"messages": [{"id": k} for k, v in outer.store.items() if token in v["body"]]}
-                )
+                names = {i: n for n, i in outer.labels_by_name.items()}
+                skip = {w[len("-label:"):] for w in q.split() if w.startswith("-label:")}
+
+                def ok(v):
+                    have = {names.get(i, i) for i in v["labels"]}
+                    return token in v["body"] and not ("-in:sent" in q and "SENT" in v["labels"]) and not have & skip
+
+                return _Req(lambda: {"messages": [{"id": k} for k, v in outer.store.items() if ok(v)]})
 
             def modify(self, userId, id, body):
                 return _Req(lambda: outer.store[id]["labels"].update(body["addLabelIds"]))
 
-            def get(self, userId, id, format):
-                return _Req(lambda: {"id": id, "labelIds": sorted(outer.store[id]["labels"])})
+            def get(self, userId, id, format, metadataHeaders=()):
+                def go():
+                    m = outer.store[id]
+                    hs = [{"name": k, "value": v} for k, v in m.get("headers", {}).items() if k in metadataHeaders]
+                    return {"id": id, "labelIds": sorted(m["labels"]), "payload": {"headers": hs}}
+
+                return _Req(go)
 
         return M()
 
@@ -230,6 +241,23 @@ def test_recipients_chosen_per_recording(env):
     hist = json.loads((tmp / "history.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert hist["recipients"] == ["me@pickycorp.com", "team@pickycorp.com"]
 
+
+
+def test_group_recipient_expands_to_members(env):
+    fake, cfg, tmp = env
+    cfg["mail"]["max_attachment_mb"] = 18
+    prefs.set_group("#team-room", ["a@example.com", "me@pickycorp.com"])
+    job = _transcribed_job(tmp)
+    job.data["recipients"] = ["me@pickycorp.com", "#team-room"]
+    job.save()
+    jobs.Worker(on_change=lambda: None)._process(jobs.Job.load(job.dir))
+    (msg,) = fake.store.values()
+    assert msg["to"] == "me@pickycorp.com, a@example.com"
+    # 내 메일함엔 '미팅녹취/그룹' 라벨도, 받는 쪽 앱이 알아보도록 그룹 표시 헤더도
+    assert {fake.labels_by_name["미팅녹취"], fake.labels_by_name["미팅녹취/team-room"]} <= msg["labels"]
+    assert msg["headers"][mailer.GROUP_HEADER] == "team-room"
+    hist = json.loads((tmp / "history.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert hist["recipients"] == ["me@pickycorp.com", "a@example.com"]
 
 def test_default_recipient_is_account(env):
     fake, cfg, tmp = env
@@ -533,3 +561,32 @@ def test_no_team_address_means_no_team_mail(env):
     job = _transcribed_job(tmp)
     jobs.Worker(on_change=lambda: None)._process(jobs.Job.load(job.dir))
     assert _sent_to(fake) == ["me@pickycorp.com"]
+
+
+def test_received_transcripts_get_labels():
+    """팀원 앱이 보낸 전사문(받은 메일)에 '미팅녹취'와 '미팅녹취/그룹' 라벨을 붙인다. 한 번만."""
+    fake = FakeGmail()
+    fake.store["r1"] = {"labels": {"INBOX"}, "body": "전사문… (MRJOB 1 1of1)", "headers": {mailer.GROUP_HEADER: "team-room"}}
+    fake.store["r2"] = {"labels": {"INBOX"}, "body": "전사문… (MRJOB 2 1of1)", "headers": {}}
+    fake.store["r3"] = {"labels": {"INBOX"}, "body": "다른 메일", "headers": {}}
+    fake.store["s1"] = {"labels": {"SENT", "INBOX"}, "body": "내가 보낸 것 (MRJOB 3 1of1)", "headers": {}}
+    assert mailer.label_received(fake, "미팅녹취") == 2
+    root, grp = fake.labels_by_name["미팅녹취"], fake.labels_by_name["미팅녹취/team-room"]
+    assert {root, grp} <= fake.store["r1"]["labels"]
+    assert root in fake.store["r2"]["labels"] and grp not in fake.store["r2"]["labels"]
+    assert fake.store["r3"]["labels"] == {"INBOX"} and fake.store["s1"]["labels"] == {"SENT", "INBOX"}
+    assert mailer.label_received(fake, "미팅녹취") == 0  # 이미 붙인 메일은 다시 보지 않음
+
+
+def test_worker_labels_inbox_when_idle_and_throttles(env, monkeypatch):
+    fake, cfg, tmp = env
+    calls = []
+    monkeypatch.setattr(jobs.mailer, "label_received", lambda svc, root: calls.append(root) or 0)
+    w = jobs.Worker(on_change=lambda: None)
+    w._label_inbox()
+    w._label_inbox()  # 10분 안에는 다시 안 함
+    assert calls == ["미팅녹취"]
+    cfg["delivery"] = "folder"  # Gmail을 안 쓰면 건드리지 않음
+    w2 = jobs.Worker(on_change=lambda: None)
+    w2._label_inbox()
+    assert calls == ["미팅녹취"]

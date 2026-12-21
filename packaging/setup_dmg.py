@@ -11,7 +11,7 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # meetrec 패키지를 찾도록
-VERSION = os.environ.get("MEETREC_VERSION", "1.3.0")
+VERSION = os.environ.get("MEETREC_VERSION", "1.4.0")
 
 PLIST = {
     "CFBundleName": "MeetingRecorder",

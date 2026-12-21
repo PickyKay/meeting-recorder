@@ -120,12 +120,13 @@
   .chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px; background: var(--chip);
     border: 1px solid transparent; cursor: pointer; user-select: none; font-size: 12px; }
   .chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .chip .n { opacity: .65; font-weight: 400; }
   .chip .x { border: none; background: none; padding: 0; color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1; }
   .add { display: flex; gap: 6px; margin-top: 6px; max-width: 360px; }
   .team-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; max-width: 360px; }
   .team-row label { flex: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
   .team-row input[type=email] { flex: 1; min-width: 0; }
-  #recTeam.off { color: var(--muted); text-decoration: line-through; }
+  #recTeam.off, .rec-group.off { color: var(--muted); text-decoration: line-through; }
   .links { display: flex; flex-wrap: wrap; gap: 2px 8px; }
   #toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); background: var(--text); color: var(--bg);
     padding: 7px 13px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; font-size: 12px; }
@@ -148,6 +149,7 @@
     <div class="rec-info" id="recInfo" hidden>
       <span class="ri-text"><span id="recMode"></span> · 🎤 <span id="recMic"></span></span>
       <button class="link small" id="recTeam" hidden></button>
+      <span id="recGroups"></span>
       <span class="meter" title="내 목소리 (마이크)">🎙<i><b id="lvMic"></b></i></span>
       <span class="meter" id="sysMeter" title="맥에서 나는 소리 (화상회의 상대방)">💻<i><b id="lvSys"></b></i></span>
     </div>
@@ -209,7 +211,7 @@
           <div class="row small"><span id="account" class="muted"></span><button class="link small" data-open="google" id="googleBtn"></button></div>
           <div id="mailBox" hidden style="margin-top:6px">
             <div class="chips" id="recipients"></div>
-            <div class="add"><input type="email" id="newRecipient" placeholder="받는 메일 추가"><button id="addRecipient">추가</button></div>
+            <div class="add"><input type="text" id="newRecipient" placeholder="받는 메일 추가" title="'#채널이름 a@회사.com, b@회사.com'처럼 붙여 넣으면 그룹으로 저장돼요"><button id="addRecipient">추가</button></div>
             <div class="team-row small" title="외부 참석자가 있는 미팅의 전사문을 팀 계정에도 보내요. 녹음 중에 이번 미팅만 뺄 수도 있어요.">
               <label><input type="checkbox" id="teamOn"> 외부 미팅은 팀 계정에도</label>
               <input type="email" id="teamEmail" placeholder="팀 계정 메일"></div>
@@ -287,6 +289,12 @@ window.render = function (state) {
     $("recTeam").classList.toggle("off", !tm.on);
     $("recTeam").title = tm.on ? `외부 미팅이라 전사문을 ${tm.email}에도 보내요. 누르면 이번 미팅만 빼요.`
       : `이번 미팅은 팀 계정(${tm.email})에 보내지 않아요. 누르면 다시 보내요.`;
+    setHTML("recGroups", (state.recipients.groups || []).map((g) => {  // 그룹 버튼: 이번 미팅만 그룹 전체에게
+      const on = state.recipients.selected.includes(g.name);
+      const tip = on ? `이번 미팅 전사문을 ${g.name} ${g.emails.length}명 모두에게 보내요. 누르면 빼요.`
+        : `누르면 이번 미팅 전사문을 ${g.name} ${g.emails.length}명 모두에게도 보내요.`;
+      return `<button class="link small rec-group ${on ? "" : "off"}" data-group="${esc(g.name)}" title="${esc(tip)}">📨 ${esc(g.name)}</button>`;
+    }).join(""));
   } else {
     recBase = null; $("elapsed").textContent = "";
     $("stateText").textContent = state.processing ? "처리 중" : "대기 중";
@@ -398,7 +406,11 @@ function renderSettings(state) {
   $("googleBtn").textContent = state.google ? "다시 연결" : "Gmail로도 받기";
   $("mailBox").hidden = !toMail;
   const r = state.recipients;
-  setHTML("recipients", r.known.map((e) => {
+  setHTML("recipients", (r.groups || []).map((g) => {  // 슬랙 채널 그룹: 누르면 멤버 전체에게
+    const on = r.selected.includes(g.name);
+    return `<span class="chip ${on ? "on" : ""}" data-email="${esc(g.name)}" title="${esc(g.emails.join(", "))}">` +
+      `${on ? "✓ " : ""}${esc(g.name)}<span class="n">${g.emails.length}</span></span>`;
+  }).join("") + r.known.map((e) => {
     const on = r.selected.includes(e);
     return `<span class="chip ${on ? "on" : ""}" data-email="${esc(e)}">${on ? "✓ " : ""}${esc(e)}` +
       (e !== state.account ? `<button class="x" title="목록에서 지우기" data-remove="${esc(e)}">×</button>` : "") + `</span>`;
@@ -421,6 +433,10 @@ document.addEventListener("click", (e) => {
   const t = e.target;
   const del = t.closest("[data-delete]"); if (del) { e.stopPropagation(); send({ action: "delete_meeting", id: del.dataset.delete }); return; }
   const rm = t.closest("[data-remove]"); if (rm) { e.stopPropagation(); send({ action: "remove_recipient", email: rm.dataset.remove }); return; }
+  const grp = t.closest("[data-group]");
+  if (grp) { const on = grp.classList.contains("off");
+    if (!on && S && S.recipients.selected.length === 1) { toast("받는 메일은 하나 이상 골라야 해요"); return; }
+    send({ action: "toggle_recipient", email: grp.dataset.group, on }); return; }
   const chip = t.closest(".chip[data-email]");
   if (chip) { const on = !chip.classList.contains("on");
     if (!on && S && S.recipients.selected.length === 1) { toast("받는 메일은 하나 이상 골라야 해요"); return; }
