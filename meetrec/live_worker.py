@@ -1,0 +1,742 @@
+"""실시간 전사, 번역, 읽기 전용 공유 서버를 실행한다."""
+
+from __future__ import annotations
+
+import atexit
+import hmac
+import http.server
+import ipaddress
+import json
+import logging
+import os
+import queue
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, TextIO
+
+log = logging.getLogger(__name__)
+_CLOSE = object()
+
+
+class EventHub:
+    """SSE 재접속용 이벤트와 현재 접속자를 관리한다."""
+
+    def __init__(self, limit: int = 2000):
+        self.events: deque[dict] = deque(maxlen=limit)
+        self.latest_status: dict | None = None
+        self._clients: dict[queue.Queue, bool] = {}
+        self._lock = threading.Lock()
+
+    def publish(self, event: dict) -> None:
+        with self._lock:
+            if event.get("type") == "status":
+                self.latest_status = event
+            else:
+                self.events.append(event)
+            clients = list(self._clients)
+        for client in clients:
+            client.put(event)
+
+    def subscribe(self, lan: bool = False) -> queue.Queue:
+        client: queue.Queue = queue.Queue()
+        with self._lock:
+            replay = list(self.events)
+            status = self.latest_status
+            self._clients[client] = lan
+        for event in replay:
+            client.put(event)
+        if status:
+            client.put(status)
+        return client
+
+    def unsubscribe(self, client: queue.Queue) -> None:
+        with self._lock:
+            self._clients.pop(client, None)
+
+    def drop_lan(self) -> None:
+        with self._lock:
+            clients = [client for client, lan in self._clients.items() if lan]
+            for client in clients:
+                self._clients.pop(client, None)
+        for client in clients:
+            client.put(_CLOSE)
+
+    def close(self) -> None:
+        with self._lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for client in clients:
+            client.put(_CLOSE)
+
+
+class _HTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, *, hub: EventHub, token: str, page: bytes,
+                 is_lan: bool, private_check: Callable[[str], bool]):
+        self.hub = hub
+        self.token = token
+        self.page = page
+        self.is_lan = is_lan
+        self.private_check = private_check
+        self.closed = False
+        super().__init__(address, handler)
+
+    def server_bind(self) -> None:
+        """이름 조회 없이 주소를 바인딩한다."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        log.debug("live http: " + fmt, *args)
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        self.send_header("Connection", "close")
+        self.close_connection = True
+
+    def _headers(self, status: int, content_type: str, length: int | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+    def _allowed(self) -> bool:
+        if self.server.closed:
+            return False
+        if not self.server.is_lan:
+            return True
+        try:
+            return bool(self.server.private_check(self.client_address[0]))
+        except (TypeError, ValueError):
+            return False
+
+    def do_GET(self) -> None:
+        if not self._allowed():
+            body = b"Forbidden\n"
+            self._headers(403, "text/plain; charset=utf-8", len(body))
+            self.wfile.write(body)
+            return
+        try:
+            path = self.path.encode("ascii")
+        except UnicodeEncodeError:
+            path = b""
+        base = f"/{self.server.token}/".encode("ascii")
+        if not hmac.compare_digest(path, base) and not hmac.compare_digest(path, base + b"events"):
+            body = b"Not found\n"
+            self._headers(404, "text/plain; charset=utf-8", len(body))
+            self.wfile.write(body)
+            return
+        if hmac.compare_digest(path, base):
+            self._headers(200, "text/html; charset=utf-8", len(self.server.page))
+            self.wfile.write(self.server.page)
+            return
+        self._events()
+
+    def _events(self) -> None:
+        self._headers(200, "text/event-stream; charset=utf-8")
+        self.wfile.write(b": connected\n\n")
+        self.wfile.flush()
+        client = self.server.hub.subscribe(self.server.is_lan)
+        try:
+            while True:
+                try:
+                    event = client.get(timeout=15)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if event is _CLOSE:
+                    break
+                data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.wfile.write(b"data: " + data + b"\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.hub.unsubscribe(client)
+            self.close_connection = True
+
+    def do_POST(self) -> None:
+        body = b"Method not allowed\n"
+        self._headers(405, "text/plain; charset=utf-8", len(body))
+        self.wfile.write(body)
+        self.close_connection = True
+
+
+def _private_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return ip.is_private or ip.is_link_local
+
+
+class LiveHTTPServer:
+    """루프백 서버를 유지하고 공유 중에만 LAN 서버를 연다."""
+
+    def __init__(self, token: str, page: bytes, hub: EventHub, port: int = 0,
+                 private_check: Callable[[str], bool] = _private_address,
+                 start_local: bool = True):
+        self.token = token
+        self.page = page
+        self.hub = hub
+        self.private_check = private_check
+        self._lock = threading.Lock()
+        self.local = self._make("127.0.0.1", port, False) if start_local else None
+        if self.local:
+            self.port = int(self.local.server_address[1])
+        elif port:
+            self.port = int(port)
+        else:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                self.port = int(probe.getsockname()[1])
+        self.lan: _HTTPServer | None = None
+        if self.local:
+            self._serve(self.local, "live-http-local")
+
+    def _make(self, host: str, port: int, is_lan: bool) -> _HTTPServer:
+        return _HTTPServer((host, port), _Handler, hub=self.hub, token=self.token,
+                           page=self.page, is_lan=is_lan, private_check=self.private_check)
+
+    @staticmethod
+    def _serve(server: _HTTPServer, name: str) -> None:
+        threading.Thread(target=server.serve_forever, name=name, daemon=True).start()
+
+    def set_share(self, on: bool, ip: str = "") -> str:
+        with self._lock:
+            if on and self.lan:
+                return ""
+            if not on and not self.lan:
+                return ""
+            if on:
+                try:
+                    server = self._make(ip, self.port, True)
+                except OSError as exc:
+                    return str(exc)
+                self.lan = server
+                self._serve(server, "live-http-lan")
+                return ""
+            server = self.lan
+            self.lan = None
+            server.closed = True
+            self.hub.drop_lan()
+        if server:
+            server.shutdown()
+            server.server_close()
+        return ""
+
+    def close(self) -> None:
+        self.set_share(False)
+        self.hub.close()
+        if self.local:
+            self.local.closed = True
+            self.local.shutdown()
+            self.local.server_close()
+
+
+class StatusWriter:
+    def __init__(self, stream: TextIO, on_broken: Callable[[], None] | None = None):
+        self.stream = stream
+        self.on_broken = on_broken
+        self._lock = threading.Lock()
+        self._broken = False
+
+    def send(self, event: str, **values) -> None:
+        broken = False
+        with self._lock:
+            if self._broken:
+                return
+            try:
+                print(json.dumps({"event": event, **values}, ensure_ascii=False),
+                      file=self.stream, flush=True)
+            except (BrokenPipeError, OSError):
+                self._broken = True
+                broken = True
+        if broken and self.on_broken:
+            self.on_broken()
+
+
+class JsonlWriter:
+    def __init__(self, path: str | None):
+        self.path = path
+        self._lock = threading.Lock()
+
+    def append(self, event: dict) -> None:
+        if not self.path or event.get("type") not in ("sentence", "translation"):
+            return
+        with self._lock, open(self.path, "a", encoding="utf-8") as file:
+            file.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+class WhisperEngine:
+    """mlx-whisper 로딩을 작업 프로세스 안으로 제한한다."""
+
+    def __init__(self, opts: dict):
+        self.opts = opts
+        self.languages = opts.get("languages") or ["ko", "en"]
+        self.model = opts["model"]
+        self._tokenizer = None
+        self._prompt_cache: dict[tuple[int, str], tuple[list[dict], str | None]] = {}
+
+    def warm(self) -> None:
+        import numpy as np
+
+        self(np.zeros(16000, dtype=np.float32), {})
+
+    def _prompt(self, term_rows: list[dict], language: str, terms_module) -> str | None:
+        key = (id(term_rows), language)
+        cached = self._prompt_cache.get(key)
+        if cached and cached[0] is term_rows:
+            return cached[1]
+        hint = ""
+        if term_rows:
+            if self._tokenizer is None:
+                from mlx_whisper.tokenizer import get_tokenizer
+                self._tokenizer = get_tokenizer(multilingual=True)
+            hint = terms_module.hint(
+                term_rows, language, lambda text: len(self._tokenizer.encode(text)))
+        base = (self.opts.get("prompts") or {}).get(language, "").strip()
+        hint_sentence = ""
+        if hint:
+            prefix = "참석자와 용어" if language == "ko" else "People and terms"
+            hint_sentence = f"{prefix}: {hint}."
+        prompt = " ".join(value for value in (hint_sentence, base) if value) or None
+        self._prompt_cache[key] = (term_rows, prompt)
+        return prompt
+
+    def __call__(self, audio, _opts: dict) -> tuple[str, str]:
+        import mlx.core as mx
+        from mlx_whisper import decoding
+        from mlx_whisper.audio import N_FRAMES, log_mel_spectrogram, pad_or_trim
+        from mlx_whisper.tokenizer import get_tokenizer
+        from mlx_whisper.transcribe import ModelHolder
+
+        from . import terms
+        from .live import is_prompt_echo
+        from .transcribe import clean_segments
+        from .transcribe_worker import choose_language
+
+        model = ModelHolder.get_model(self.model, mx.float16)
+        encode_started = time.perf_counter()
+        mel = log_mel_spectrogram(audio, n_mels=model.dims.n_mels)
+        mel = pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16)
+        features = model.encoder(mel[None])
+        mx.eval(features)
+        encode_ms = (time.perf_counter() - encode_started) * 1000
+        detect_started = time.perf_counter()
+        if len(self.languages) == 1:
+            language = self.languages[0]
+        else:
+            _, probs = decoding.detect_language(model, features)
+            language, _ = choose_language([probs[0]], self.languages, fallback=self.languages[0])
+        detect_ms = (time.perf_counter() - detect_started) * 1000
+        term_rows = terms.load(self.opts.get("terms_file")) if self.opts.get("terms_file") else []
+        prompt = self._prompt(term_rows, language, terms)
+        tokenizer = get_tokenizer(
+            model.is_multilingual, num_languages=model.num_languages,
+            language=language, task="transcribe",
+        )
+        prompt_tokens = tokenizer.encode(" " + prompt.strip()) if prompt else None
+        decode_started = time.perf_counter()
+        results = decoding.decode(model, features, decoding.DecodingOptions(
+            language=language, prompt=prompt_tokens, temperature=0.0,
+            without_timestamps=True, fp16=True,
+        ))
+        result = results[0]
+        decode_ms = (time.perf_counter() - decode_started) * 1000
+        segment = {
+            "text": result.text,
+            "no_speech_prob": result.no_speech_prob,
+            "avg_logprob": result.avg_logprob,
+            "start": 0.0,
+            "end": len(audio) / 16000,
+        }
+        cleaned = clean_segments([segment], self.opts.get("drop_phrases") or [])
+        text = " ".join(segment["text"].strip() for segment in cleaned if segment.get("text")).strip()
+        if result.compression_ratio > 2.4:
+            text = ""
+        if is_prompt_echo(text, prompt):
+            text = ""
+        text = terms.fix(text, term_rows, language)
+        log.info("live whisper audio_sec=%.2f encode_ms=%d detect_ms=%d decode_ms=%d "
+                 "lang=%s chars=%d no_speech=%.3f avg_logprob=%.3f",
+                 len(audio) / 16000, round(encode_ms), round(detect_ms), round(decode_ms),
+                 language, len(text), result.no_speech_prob, result.avg_logprob)
+        return language, text
+
+
+class LlamaTranslator:
+    def __init__(self, options: dict, status: StatusWriter, stop: threading.Event):
+        self.options = options
+        self.status = status
+        self.stop_event = stop
+        self.state = "off"
+        self.detail = ""
+        self.process: subprocess.Popen | None = None
+        self.port = 0
+        self._ready = threading.Event()
+        self._done = threading.Event()
+        atexit.register(self.close)
+
+    def start(self) -> str:
+        model = self.options.get("model")
+        configured = self.options.get("server") or "llama-server"
+        binary = shutil.which(configured)
+        if not binary and Path("/opt/homebrew/bin/llama-server").is_file():
+            binary = "/opt/homebrew/bin/llama-server"
+        if not model or not binary:
+            self.state = "off"
+            self.detail = "번역 모델 없음" if not model else "llama-server 없음"
+            self._done.set()
+            self.status.send("translator", state="off", detail=self.detail)
+            return "off"
+        self.state = "starting"
+        threading.Thread(target=self._launch, args=(binary, model), name="live-llama", daemon=True).start()
+        return "starting"
+
+    def _launch(self, binary: str, model: str) -> None:
+        try:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                self.port = int(sock.getsockname()[1])
+            self.process = subprocess.Popen(
+                [binary, "-m", model, "--host", "127.0.0.1", "--port", str(self.port),
+                 "-ngl", "99", "-c", "4096", "--jinja"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 60
+            while not self.stop_event.is_set() and time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise RuntimeError(f"llama-server 종료 (code {self.process.returncode})")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1):
+                        self.state = "ready"
+                        self._ready.set()
+                        self.status.send("translator", state="ready")
+                        return
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(0.2)
+            if not self.stop_event.is_set():
+                raise TimeoutError("llama-server 준비 시간 초과")
+        except Exception as exc:
+            self.state = "error"
+            self.detail = str(exc)
+            self.status.send("translator", state="error", detail=self.detail)
+        finally:
+            self._done.set()
+
+    def wait_available(self) -> bool:
+        while not self.stop_event.is_set() and not self._ready.wait(0.2):
+            if self._done.is_set():
+                return False
+        return self._ready.is_set()
+
+    def __call__(self, text: str, target: str, refs: list[tuple[str, str]]) -> str:
+        from .live import hy_prompt
+
+        body = json.dumps({
+            "messages": [{"role": "user", "content": hy_prompt(text, target, refs)}],
+            "temperature": 0.1,
+            "max_tokens": 512,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/v1/chat/completions", data=body,
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            data = json.load(response)
+        return str(data["choices"][0]["message"]["content"]).strip()
+
+    def close(self) -> None:
+        process = self.process
+        self.process = None
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+@dataclass
+class TranslationTask:
+    sentence: dict
+    end_wall: float
+
+
+def _read_page() -> bytes:
+    return Path(__file__).with_name("live_view.html").read_bytes()
+
+
+def run(opts: dict, *, transcribe_chunk: Callable | None = None,
+        translate_text: Callable | None = None, stdin: TextIO | None = None,
+        stdout: TextIO | None = None, page: bytes | None = None) -> int:
+    """작업기를 실행한다. 테스트에서는 전사·번역 함수를 주입할 수 있다."""
+    import numpy as np
+
+    from . import terms
+    from .live import Resampler, Segmenter, SentenceAssembler, valid_translation
+
+    stdin = stdin if stdin is not None else sys.stdin
+    stdout = stdout if stdout is not None else sys.stdout
+    stop_event = threading.Event()
+    status = StatusWriter(stdout, on_broken=stop_event.set)
+    hub = EventHub()
+    server = LiveHTTPServer(opts["token"], page if page is not None else _read_page(), hub, int(opts.get("port") or 0))
+    jsonl = JsonlWriter(opts.get("out_jsonl"))
+    chunks: queue.Queue = queue.Queue()
+    translations: queue.Queue = queue.Queue()
+    latencies: list[int] = []
+    counters = {"sentences": 0, "audio_end": 0.0, "transcribed_end": 0.0}
+    counters_lock = threading.Lock()
+    last_status: tuple | None = None
+    status_lock = threading.Lock()
+    engine = WhisperEngine(opts) if transcribe_chunk is None else None
+    transcribe_chunk = transcribe_chunk or engine
+    llama = None
+    translator_state = "ready" if translate_text else "off"
+    if translate_text is None:
+        llama = LlamaTranslator(opts.get("translate") or {}, status, stop_event)
+        translator_state = llama.start()
+        if translator_state != "off":
+            translate_text = llama
+
+    def publish(event: dict) -> None:
+        hub.publish(event)
+        jsonl.append(event)
+
+    segmenter = Segmenter(
+        silence_sec=float(opts.get("silence_sec", 0.6)),
+        max_chunk_sec=float(opts.get("max_chunk_sec", 9.0)),
+    )
+    assembler = SentenceAssembler()
+    last_language = "ko"
+
+    def send_live_status() -> None:
+        nonlocal last_status
+        value = (bool(segmenter.speaking), assembler.pending or "")
+        with status_lock:
+            if value == last_status:
+                return
+            last_status = value
+        publish({"type": "status", "speaking": value[0], "pending": value[1],
+                 "lang": last_language})
+
+    chunk_walls: list[tuple[float, float]] = []
+
+    def sentence_wall(sentence: dict) -> float:
+        eligible = [wall for audio_end, wall in chunk_walls if audio_end <= float(sentence["t1"]) + 0.001]
+        return eligible[-1] if eligible else time.time()
+
+    def emit_sentences(sentences: list[dict]) -> None:
+        for sentence in sentences:
+            event = {"type": "sentence", **sentence, "at": time.time()}
+            publish(event)
+            with counters_lock:
+                counters["sentences"] += 1
+            if sentence["lang"] in ("ko", "en") and translate_text is not None:
+                translations.put(TranslationTask(sentence, sentence_wall(sentence)))
+
+    def transcriber() -> None:
+        nonlocal last_language
+        while True:
+            try:
+                chunk = chunks.get(timeout=0.1)
+            except queue.Empty:
+                emit_sentences(assembler.poll(time.time(), segmenter.speaking))
+                send_live_status()
+                continue
+            if chunk is _CLOSE:
+                break
+            t0, t1, audio, end_wall, closed = chunk
+            chunk_walls.append((float(t1), float(end_wall)))
+            try:
+                language, text = transcribe_chunk(audio, opts)
+            except Exception:
+                log.exception("실시간 전사 실패")
+                status.send("error", message="실시간 전사에 실패했어요")
+                continue
+            last_language = language
+            with counters_lock:
+                counters["transcribed_end"] = float(t1)
+            if text.strip():
+                emit_sentences(assembler.add(
+                    text.strip(), language, float(t0), float(t1), time.time(), closed=closed))
+            send_live_status()
+        emit_sentences(assembler.flush())
+        send_live_status()
+        translations.put(_CLOSE)
+
+    def translator() -> None:
+        available = not llama or llama.wait_available()
+        term_path = opts.get("terms_file")
+        while True:
+            task = translations.get()
+            if task is _CLOSE:
+                return
+            sentence = task.sentence
+            target = "en" if sentence["lang"] == "ko" else "ko"
+            rows = terms.load(term_path) if term_path and available else []
+            refs = terms.glossary(sentence["text"], rows, sentence["lang"]) if available else []
+            output = ""
+            failed = True
+            translate_started = time.perf_counter()
+            for _ in range(2 if available else 0):
+                try:
+                    output = translate_text(sentence["text"], target, refs).strip()
+                    if valid_translation(sentence["text"], output):
+                        failed = False
+                        break
+                except Exception:
+                    log.exception("실시간 번역 실패")
+            translate_ms = (time.perf_counter() - translate_started) * 1000
+            log.info("live translate translate_ms=%d refs=%d valid=%s failed=%s",
+                     round(translate_ms), len(refs), not failed, failed)
+            latency = max(0, int((time.time() - task.end_wall) * 1000))
+            latencies.append(latency)
+            publish({"type": "translation", "id": sentence["id"], "lang": target,
+                     "text": output if not failed else "", "failed": failed,
+                     "at": time.time(), "lat_ms": latency})
+
+    def controls() -> None:
+        for line in stdin:
+            try:
+                command = json.loads(line)
+            except (json.JSONDecodeError, TypeError):
+                status.send("error", message="제어 명령이 올바르지 않아요")
+                continue
+            if command.get("cmd") == "stop":
+                stop_event.set()
+                return
+            if command.get("cmd") == "share":
+                on = bool(command.get("on"))
+                error = server.set_share(on, str(command.get("ip") or ""))
+                status.send("share", on=on and not error, error=error)
+        stop_event.set()
+
+    transcription_thread = threading.Thread(target=transcriber, name="live-transcribe", daemon=True)
+    translation_thread = threading.Thread(target=translator, name="live-translate", daemon=True)
+    control_thread = threading.Thread(target=controls, name="live-control", daemon=True)
+    transcription_thread.start()
+    translation_thread.start()
+    control_thread.start()
+
+    path = Path(opts["pcm"])
+    samplerate = int(opts["samplerate"])
+    resampler = Resampler(samplerate)
+    file = None
+    seen_file = False
+    last_stats = time.monotonic()
+    try:
+        if engine:
+            engine.warm()
+        ready_translator = translator_state
+        if llama:
+            ready_translator = llama.state if llama.state in ("ready", "off") else (
+                "off" if llama.state == "error" else "starting")
+        status.send("ready", port=server.port, translator=ready_translator)
+        while not stop_event.is_set():
+            if file is None:
+                try:
+                    file = open(path, "rb")
+                    seen_file = True
+                    start = opts.get("start_byte")
+                    file.seek(os.path.getsize(path) if start is None else int(start))
+                except FileNotFoundError:
+                    if seen_file:
+                        stop_event.set()
+                    else:
+                        time.sleep(0.1)
+                    continue
+            data = file.read(192000)
+            if data:
+                if len(data) % 2:
+                    data += file.read(1)
+                pcm = np.frombuffer(data, dtype="<i2")
+                samples = resampler.feed(pcm)
+                with counters_lock:
+                    counters["audio_end"] += len(samples) / 16000
+                for chunk in segmenter.feed(samples, time.time()):
+                    chunks.put(chunk)
+                send_live_status()
+            else:
+                if not path.exists():
+                    stop_event.set()
+                    continue
+                time.sleep(0.1)
+            if time.monotonic() - last_stats >= 5:
+                with counters_lock:
+                    backlog = max(0.0, counters["audio_end"] - counters["transcribed_end"])
+                    count = counters["sentences"]
+                ordered = sorted(latencies)
+                median = ordered[len(ordered) // 2] if ordered else 0
+                status.send("stats", sentences=count, backlog_sec=round(backlog, 2), lat_ms_median=median)
+                last_stats = time.monotonic()
+
+        if file is not None:
+            while True:
+                data = file.read(192000)
+                if not data:
+                    break
+                if len(data) % 2:
+                    data += file.read(1)
+                samples = resampler.feed(np.frombuffer(data, dtype="<i2"))
+                for chunk in segmenter.feed(samples, time.time()):
+                    chunks.put(chunk)
+        for chunk in segmenter.flush():
+            chunks.put(chunk)
+        chunks.put(_CLOSE)
+        deadline = time.monotonic() + 20
+        transcription_thread.join(max(0, deadline - time.monotonic()))
+        translation_thread.join(max(0, deadline - time.monotonic()))
+        publish({"type": "ended"})
+        time.sleep(1)
+        return 0
+    except Exception as exc:
+        log.exception("실시간 작업기 오류")
+        status.send("error", message=str(exc))
+        return 1
+    finally:
+        stop_event.set()
+        if file is not None:
+            file.close()
+        if llama:
+            llama.close()
+        server.close()
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for name in ("httpx", "httpx2", "huggingface_hub"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+    if len(sys.argv) != 2:
+        print("usage: python -m meetrec.live_worker <opts.json>", file=sys.stderr)
+        return 2
+    with open(sys.argv[1], encoding="utf-8") as file:
+        opts = json.load(file)
+    return run(opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

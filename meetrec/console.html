@@ -93,6 +93,15 @@
   .help p { margin: 0; }
   .note { font-size: 12px; color: var(--warn); margin-top: 6px; }
 
+  /* 실시간 번역 */
+  .live { display: grid; gap: 8px; }
+  .live-title { font-weight: 600; }
+  .live-status { color: var(--muted); font-size: 12px; }
+  .live-share { display: grid; grid-template-columns: 104px 1fr; gap: 10px; align-items: center; }
+  .live-share img { width: 104px; height: 104px; border-radius: 6px; background: #fff; image-rendering: pixelated; }
+  .live-url { user-select: text; overflow-wrap: anywhere; font-size: 12px; }
+  @media (max-width: 420px) { .live-share { grid-template-columns: 82px 1fr; } .live-share img { width: 82px; height: 82px; } }
+
   /* 최근 */
   .job { display: grid; grid-template-columns: 84px 1fr auto auto; gap: 10px; align-items: center; padding: 6px 2px; border-top: 1px solid var(--line); }
   .job:first-child { border-top: none; }
@@ -161,6 +170,27 @@
   <div class="banner" id="warning" hidden></div>
   <div class="banner" id="permWarn" hidden>⚠️ 시스템 오디오 녹음 권한이 꺼져 있어 상대방 소리가 녹음되지 않아요.
     <button class="link" data-open="audio_permission">설정 열기</button></div>
+
+  <section class="card live" id="liveCard">
+    <label class="row live-title"><input type="checkbox" id="liveEnabled"> 실시간 번역 (한↔영)</label>
+    <div class="hint">녹음하면서 자막을 만들고, 같은 와이파이의 휴대폰·노트북에서도 볼 수 있어요.</div>
+    <div id="liveControls" hidden>
+      <div class="row">
+        <span class="live-status" id="liveStatus"></span><span class="spacer"></span>
+        <button id="openLive">번역 화면 열기</button>
+      </div>
+      <label class="row small" style="margin-top:8px"><input type="checkbox" id="shareLive"> 같은 와이파이에 공유 <span id="sharePending" hidden>여는 중…</span></label>
+      <div class="note" id="shareError" hidden></div>
+      <div class="live-share" id="liveShare" hidden>
+        <img id="liveQr" alt="공유 주소 QR 코드" hidden>
+        <div>
+          <div class="live-url" id="liveUrl"></div>
+          <button class="link small" id="copyLive">주소 복사</button>
+          <div class="hint">같은 와이파이에 연결된 기기에서만 열려요. 녹음을 끝내면 링크도 닫혀요.</div>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <!-- 녹음 전: 미팅 · 형태 · 마이크 -->
   <section class="card" id="setupCard">
@@ -268,6 +298,7 @@ window.render = function (state) {
   if (state.toast) { toast(state.toast); delete state.toast; }
   if (state.select_key) { selected = state.select_key; delete state.select_key; }
   const rec = state.recording;
+  const live = state.live || { enabled: false, state: "off" };
 
   // 상단 상태
   $("hero").className = "card hero" + (rec ? " recording" : state.processing ? " processing" : "");
@@ -320,6 +351,36 @@ window.render = function (state) {
   $("warning").hidden = !state.warning; $("warning").textContent = state.warning ? "⚠️ " + state.warning : "";
   const perm = state.capture === "tap" ? state.capture_permission : "granted";
   $("permWarn").hidden = perm !== "denied";
+
+  // 실시간 번역
+  $("liveCard").hidden = pc !== "맥";
+  $("liveEnabled").checked = !!live.enabled;
+  const hasLive = !!rec && live.state !== "off";
+  $("liveControls").hidden = !hasLive;
+  if (hasLive) {
+    const translator = live.translator || "";
+    $("liveStatus").textContent = live.state === "error" ? (live.error || "실시간 번역 오류")
+      : live.state === "starting" ? "준비 중…"
+      : translator === "off" ? "번역 엔진 없음 — 받아쓰기만"
+      : translator === "error" ? "번역 엔진 오류 — 받아쓰기만"
+      : translator === "starting" ? "받아쓰기 준비됨 · 번역 엔진 준비 중…"
+      : live.state === "ready" ? "실시간 받아쓰기·번역 중" : "종료 중…";
+    $("openLive").disabled = !live.url;
+    const share = live.share || {};
+    $("shareLive").checked = !!share.on;
+    $("shareLive").disabled = !live.url;
+    $("sharePending").hidden = !share.pending;
+    $("shareError").hidden = !share.error;
+    $("shareError").textContent = share.error || "";
+    $("liveShare").hidden = !share.on || !!share.pending;
+    $("liveUrl").textContent = share.url || "";
+    const qr = share.qr || "";
+    if ($("liveQr").dataset.src !== qr) {
+      $("liveQr").dataset.src = qr;
+      if (qr) $("liveQr").src = qr; else $("liveQr").removeAttribute("src");
+    }
+    $("liveQr").hidden = !qr;
+  }
 
   // 녹음 전 설정: 미팅 · 형태 · 마이크
   $("setupCard").hidden = !!rec;
@@ -456,6 +517,10 @@ $("inSel").onchange = (e) => send({ action: "set_audio", kind: "input", uid: e.t
 $("outSel").onchange = (e) => send({ action: "set_audio", kind: "output", uid: e.target.value });
 $("startBtn").onclick = () => send({ action: "start", key: selected, mode: S ? S.mode : "inperson" });
 $("stopBtn").onclick = () => send({ action: "stop" });
+$("liveEnabled").onchange = (e) => send({ action: "set_live", on: e.target.checked });
+$("shareLive").onchange = (e) => send({ action: "set_share", on: e.target.checked });
+$("openLive").onclick = () => send({ action: "open_live" });
+$("copyLive").onclick = () => send({ action: "copy_share" });
 $("retryBtn").onclick = () => send({ action: "retry" });
 $("moreJobs").onclick = () => { showAllJobs = !showAllJobs; renderedKeys.jobs = null; if (S) window.render(S); };
 $("volume").addEventListener("input", (e) => { volumeDragging = true; $("volumeVal").textContent = e.target.value + "%"; });

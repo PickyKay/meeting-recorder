@@ -61,6 +61,16 @@ whisper:
   initial_prompt: "안녕하세요. 오늘 미팅에서는 TikTok Shop, GMV, campaign 일정과 KPI를 이야기하겠습니다."
   initial_prompt_en: "Hello. In today's meeting we'll talk about TikTok Shop, GMV, the campaign schedule and KPIs."
 
+# 실시간 받아쓰기·한영 번역. 콘솔에서 켜고 끌 수 있어요.
+live:
+  terms_file: ""              # 비우면 데이터 폴더의 terms.csv
+  translate:
+    enabled: true
+    server: llama-server
+    model: ""                 # 비우면 데이터 폴더 models/의 첫 *.gguf (없으면 받아쓰기만)
+  silence_sec: 0.6            # 이만큼 조용하면 한 발화를 마침
+  max_chunk_sec: 9.0          # 긴 발화를 나누는 최대 길이
+
 mail:
   max_attachment_mb: 18     # 한 통의 첨부 합계 상한. 넘으면 오디오를 나눠 여러 통으로 보냅니다.
 

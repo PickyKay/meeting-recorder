@@ -18,7 +18,7 @@ APP_NAME = "MeetingRecorder"
 if IS_WINDOWS:  # 녹음 파일이 커서 로밍되지 않는 LocalAppData에 둔다
     DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / APP_NAME
 else:
-    DATA_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
+    DATA_DIR = Path(os.environ.get("MEETREC_DATA_DIR") or Path.home() / "Library" / "Application Support" / APP_NAME)
 JOBS_DIR = DATA_DIR / "jobs"
 LOG_DIR = DATA_DIR / "logs"
 CONFIG_PATH = DATA_DIR / "config.yaml"
@@ -83,6 +83,12 @@ DEFAULTS: dict = {
             "Thanks for watching",
             "Please subscribe",
         ],
+    },
+    "live": {
+        "terms_file": "",
+        "translate": {"enabled": True, "server": "llama-server", "model": ""},
+        "silence_sec": 0.6,
+        "max_chunk_sec": 9.0,
     },
     "mail": {"max_attachment_mb": 18},
     "labels": {
@@ -160,6 +166,13 @@ def load_config(path: Path | None = None) -> dict:
     cfg = _merge(DEFAULTS, user)
     cfg["domain_labels"] = {str(k).lower().strip(): str(v) for k, v in (cfg.get("domain_labels") or {}).items()}
     cfg["internal_domains"] = [str(d).lower().strip() for d in (cfg.get("internal_domains") or [])]
+    live = cfg["live"]
+    if not live.get("terms_file"):
+        live["terms_file"] = str(DATA_DIR / "terms.csv")
+    translate = live["translate"]
+    if not translate.get("model"):
+        models = sorted((DATA_DIR / "models").glob("*.gguf"))
+        translate["model"] = str(models[0]) if models else ""
     if IS_WINDOWS:
         _windows_overrides(cfg)
     return cfg

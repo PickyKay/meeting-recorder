@@ -17,7 +17,7 @@ from pathlib import Path
 import objc
 import rumps
 import rumps.rumps as _rumps_impl
-from AppKit import NSApplication, NSMenu, NSMenuItem
+from AppKit import NSApplication, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString
 from Foundation import NSObject
 from PyObjCTools import AppHelper
 
@@ -136,6 +136,7 @@ class MeetingRecorderApp(rumps.App):
         self.cfg = load_config()
         self.recorder: Recorder | None = None
         self.job: Job | None = None
+        self.live = None
         self.prev_output: str | None = None
         self.hotkey: GlobalHotKey | None = None
         self.hotkey_label = ""
@@ -272,6 +273,7 @@ class MeetingRecorderApp(rumps.App):
             self.push_console()
 
     def on_tick(self, _):
+        self._test_control_tick()
         if self._asleep:  # 노트북을 닫은 동안(다크 웨이크 포함)은 주기 작업을 하지 않는다
             return
         self._tick_count += 1
@@ -289,6 +291,23 @@ class MeetingRecorderApp(rumps.App):
             if self._tick_count % 120 == 0:
                 self._refresh_events()
             self.push_console()
+
+    def _test_control_tick(self) -> None:
+        """UI 없이 콘솔 동작을 확인하는 배포 테스트용 제어 파일."""
+        control = os.environ.get("MEETREC_TEST_CONTROL")
+        if not control:
+            return
+        path = Path(control)
+        try:
+            if path.exists():
+                msg = json.loads(path.read_text(encoding="utf-8"))
+                path.unlink()
+                self._handle_console(msg)
+            Path(f"{path}.state.json").write_text(
+                json.dumps(self.console_state(), ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            log.exception("테스트 제어 파일 처리 실패: %s", path)
 
     # ------------------------------------------------------------------ 녹음 중 감시 / 평소 소리 설정
     def _detect_call_during_recording(self) -> None:
@@ -950,6 +969,10 @@ class MeetingRecorderApp(rumps.App):
             "model": {"state": self.model.state, "percent": self.model.percent if self.model.state == "downloading" else 100,
                       "error": self.model.error},
             "capture_permission": self._capture_permission() if self._capture_mode() == "tap" else "granted",
+            "live": {
+                "enabled": prefs.live_enabled(),
+                **(self.live.state() if self.live else {"state": "off"}),
+            },
         }
         if self._toast:
             state["toast"], self._toast = self._toast, None
@@ -1043,6 +1066,29 @@ class MeetingRecorderApp(rumps.App):
                 self._toast = "메일 주소 형식이 아니에요"
         elif action == "set_team_enabled":
             prefs.set_team_enabled(bool(msg.get("on")))
+        elif action == "set_live":
+            on = bool(msg.get("on"))
+            prefs.set_live_enabled(on)
+            if on and self.recorder and self.job and self.live is None:
+                self._start_live_session()
+            elif not on:
+                self._stop_live_session()
+        elif action == "set_share":
+            if self.live:
+                self.live.set_share(bool(msg.get("on")))
+        elif action == "open_live":
+            if self.live:
+                url = str(self.live.state().get("url") or "")
+                if url:
+                    subprocess.run(["open", url])
+        elif action == "copy_share":
+            if self.live:
+                url = str((self.live.state().get("share") or {}).get("url") or "")
+                if url:
+                    board = NSPasteboard.generalPasteboard()
+                    board.clearContents()
+                    board.setString_forType_(url, NSPasteboardTypeString)
+                    self._toast = "주소를 복사했어요"
         elif action == "set_team_for_recording":  # 이번 미팅만 팀 계정에 보내거나 빼기
             if self.recorder and self.job:
                 self.job.data["send_team"] = bool(msg.get("on"))
@@ -1099,6 +1145,40 @@ class MeetingRecorderApp(rumps.App):
             self.stop_recording()
         else:
             self.start_recording()
+
+    def _start_live_session(self) -> None:
+        """현재 녹음의 실시간 세션을 시작한다. 실패해도 녹음은 계속한다."""
+        if self.live is not None or self.recorder is None or self.job is None:
+            return
+        try:
+            from meetrec.live import LiveSession
+
+            title = (self.job.data.get("meeting") or {}).get("title") or "미팅"
+            session = LiveSession(
+                self.job.dir,
+                self.job.file(PCM),
+                self.recorder.samplerate,
+                self.cfg,
+                title,
+                lambda: AppHelper.callAfter(self.push_console),
+            )
+            self.live = session
+            session.start()
+        except Exception as e:
+            self.live = None
+            log.exception("실시간 번역 시작 실패")
+            self._toast = "실시간 번역을 시작하지 못했어요"
+            notify("미팅 녹취", f"실시간 번역을 시작하지 못했습니다: {e}")
+
+    def _stop_live_session(self) -> None:
+        session = self.live
+        if session is None:
+            return
+        try:
+            session.stop()
+        except Exception:
+            log.exception("실시간 번역 종료 실패")
+        self.live = None
 
     def _restore_stale_output(self) -> None:
         """앱이 녹음 중에 비정상 종료돼 출력이 다중 출력 기기에 남아 있으면 원래 기기로 돌린다."""
@@ -1258,6 +1338,8 @@ class MeetingRecorderApp(rumps.App):
             job.data["meeting"] = meeting
         job.save()
         self.recorder, self.job = rec, job
+        if prefs.live_enabled():
+            self._start_live_session()
         self.title = f"{ICON_REC} 00:00"
         self.refresh()
         log.info("녹음 시작: %s → %s (%s 미팅, 마이크 %s)", meeting["title"] if meeting else "(일정 확인 중)",
@@ -1318,6 +1400,7 @@ class MeetingRecorderApp(rumps.App):
                 self.recorder.stop()
             except Exception:
                 log.exception("녹음 중지 실패")
+            self._stop_live_session()
             self.recorder, self.job = None, None
             self._restore_output()
             self._remove_recording_devices()
@@ -1334,6 +1417,7 @@ class MeetingRecorderApp(rumps.App):
         self._stall_notified = False
         self._silent_notified = False
         if rec is None or job is None:
+            self._stop_live_session()
             return
         try:
             duration = rec.stop()
@@ -1342,6 +1426,7 @@ class MeetingRecorderApp(rumps.App):
             notify("미팅 녹취", f"녹음 저장 중 오류: {e}")
             pcm = job.file(PCM)
             duration = (pcm.stat().st_size / 2 / rec.samplerate) if pcm.exists() else 0
+        self._stop_live_session()
         self._restore_output()
         self._remove_recording_devices()
         self._rec_listen_uid = None

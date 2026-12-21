@@ -48,13 +48,15 @@ def backend() -> str:
     return "mlx" if IS_MAC else "fw"
 
 
-def worker_command(args: list[str]) -> tuple[list[str], dict]:
+def worker_command(args: list[str], module: str | None = None) -> tuple[list[str], dict]:
     """전사 프로세스 실행 명령과 추가 인자 (윈도우 설치본은 자기 자신을 --transcribe-worker로 실행)."""
-    module = "meetrec.transcribe_worker" if backend() == "mlx" else "meetrec.transcribe_worker_fw"
+    module = module or ("meetrec.transcribe_worker" if backend() == "mlx" else "meetrec.transcribe_worker_fw")
     env = dict(os.environ)
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     kwargs: dict = {"env": env}
-    if getattr(sys, "frozen", False) and not IS_MAC:  # PyInstaller로 묶은 윈도우 앱
+    if getattr(sys, "frozen", False) and not IS_MAC and module in (
+        "meetrec.transcribe_worker", "meetrec.transcribe_worker_fw"
+    ):  # PyInstaller로 묶은 윈도우 앱
         cmd = [sys.executable, "--transcribe-worker", *args]
     else:
         cmd = [sys.executable, "-m", module, *args]

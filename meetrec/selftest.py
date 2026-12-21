@@ -39,7 +39,8 @@ def run(out_path: Path) -> dict:
         import importlib
 
         for name in ("AppKit", "AVFoundation", "EventKit", "Quartz", "WebKit", "rumps", "sounddevice", "yaml",
-                     "googleapiclient.discovery", "google_auth_oauthlib.flow", "huggingface_hub"):
+                     "googleapiclient.discovery", "google_auth_oauthlib.flow", "huggingface_hub",
+                     "meetrec.live", "meetrec.terms"):
             importlib.import_module(name)
         return "ok"
 

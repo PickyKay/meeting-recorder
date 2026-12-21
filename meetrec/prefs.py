@@ -60,6 +60,17 @@ def save(data: dict) -> None:
         tmp.replace(PREFS_PATH)
 
 
+def live_enabled() -> bool:
+    """실시간 받아쓰기·번역을 새 녹음에서 켤지."""
+    return bool(load().get("live_enabled", False))
+
+
+def set_live_enabled(on: bool) -> None:
+    data = load()
+    data["live_enabled"] = bool(on)
+    save(data)
+
+
 def recipients(account: str) -> tuple[list[str], list[str]]:
     """(알고 있는 주소들, 기본으로 선택된 주소·그룹들). 처음엔 연결된 계정 하나.
 
