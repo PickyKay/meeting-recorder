@@ -34,7 +34,7 @@ def _job() -> dict:
             "start": "2026-12-22T10:00:00+09:00",
             "end": "2026-12-22T11:00:00+09:00",
             "attendees": [{"email": "lee@example.com", "name": "Lee", "response": "accepted"}],
-            "organizer": {"email": "kay@example.com", "name": "Kay"},
+            "organizer": {"email": "alex@example.com", "name": "Alex"},
             "location": "Room 3",
             "conference": "",
             "html_link": "",
@@ -62,7 +62,7 @@ def test_english_email_subject_and_body_have_no_hangul():
     job = _job()
     message = mailer.build_message(
         job=job,
-        my_email="kay@example.com",
+        my_email="alex@example.com",
         to_email="lee@example.com",
         part=1,
         total=1,
