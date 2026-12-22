@@ -41,6 +41,7 @@ def test_segmenter_silence_split_and_end_wall():
     assert chunk.t1 == pytest.approx(0.96, abs=0.04)
     assert chunk.end_wall == 2.0
     assert chunk.closed is True
+    assert chunk.closed_wall == 3.0
     assert not segmenter.speaking
 
 
@@ -56,7 +57,41 @@ def test_segmenter_drops_blips_and_cuts_long_audio():
     assert len(chunks) >= 2
     assert sum(len(chunk.audio) for chunk in chunks) >= 4.0 * 16000
     assert all(chunk.end_wall == 5.0 for chunk in chunks)
+    assert all(chunk.closed_wall == 5.0 for chunk in chunks)
     assert chunks[-1].closed is True
+
+
+def test_segmenter_active_returns_float32_copy():
+    segmenter = live.Segmenter()
+    segmenter.feed(_audio((0.3, 0.001), (1.2, 0.08)), now=2.0)
+
+    active = segmenter.active()
+
+    assert active is not None
+    t0, audio = active
+    assert t0 == pytest.approx(0.1, abs=0.03)
+    assert audio.dtype == np.float32
+    assert len(audio) >= 16000
+    audio[:] = 0
+    assert np.any(segmenter.active()[1])
+
+
+def test_segmenter_soft_cut_splits_at_short_pause_and_can_be_disabled():
+    utterance = _audio((0.3, 0.001), (4.5, 0.08), (0.3, 0.001),
+                       (1.5, 0.08), (0.7, 0.001))
+    soft = live.Segmenter(soft_cut_sec=4.0, soft_pause_sec=0.25)
+    chunks = soft.feed(utterance, now=8.0)
+    chunks += soft.flush()
+
+    assert len(chunks) == 2
+    assert chunks[0].closed is False
+    assert chunks[1].closed is True
+
+    disabled = live.Segmenter(soft_cut_sec=0.0, soft_pause_sec=0.25)
+    chunks = disabled.feed(utterance, now=8.0)
+    chunks += disabled.flush()
+    assert len(chunks) == 1
+    assert chunks[0].closed is True
 
 
 def test_sentence_assembler_complete_pending_and_language_switch():
@@ -156,10 +191,15 @@ def test_live_session_defaults_and_explicit_paths(tmp_path, monkeypatch):
                                config, "주간 싱크", lambda: None)
     assert session.options["terms_file"] == str(data_dir / "terms.csv")
     assert session.options["translate"]["model"] == str(models / "a.gguf")
-    assert session.options["silence_sec"] == 0.6
+    assert session.options["silence_sec"] == 0.5
     assert session.options["max_chunk_sec"] == 9.0
+    assert session.options["interim_sec"] == 1.2
+    assert session.options["soft_cut_sec"] == 4.0
+    assert session.options["soft_pause_sec"] == 0.25
     assert session.options["start_byte"] == 6
-    assert "주간 싱크" in session.options["prompts"]["ko"]
+    assert session.options["meeting_title"] == "주간 싱크"  # 미팅명은 따로 넘긴다 (힌트 맨 앞에 둠)
+    assert "주간 싱크" not in session.options["prompts"]["ko"]
+    assert session.options["boost"] == []
 
     config["live"] = {"terms_file": "/tmp/custom.csv", "translate": {
         "enabled": False, "model": "/tmp/model.gguf", "server": "/tmp/server"}}
@@ -228,3 +268,30 @@ def test_live_session_starts_worker_offline_when_model_is_ready(tmp_path, monkey
 
     assert seen["kwargs"]["env"] == {"EXISTING": "1", "HF_HUB_OFFLINE": "1"}
     session._stderr.close()
+
+
+def test_segmenter_finds_pauses_in_a_noisy_room():
+    """회의실 소음이 0.004보다 크면 예전에는 쉼을 못 찾아 모든 발화가 최대 길이에서 끊겼다."""
+    rng = np.random.default_rng(7)
+
+    def part(seconds, level):
+        return (rng.standard_normal(int(seconds * 16000)) * level).astype(np.float32)
+
+    noise, speech = 0.013, 0.06            # 실제 회의에서 잰 값: 바닥 0.012~0.015, 말소리 0.03~0.07
+    audio = np.concatenate([part(3.0, noise)] + [x for _ in range(4) for x in (part(2.5, speech), part(0.8, noise))])
+    segmenter = live.Segmenter(silence_sec=0.6, max_chunk_sec=9.0)
+    chunks = []
+    for start in range(0, len(audio), 1600):
+        chunks += segmenter.feed(audio[start:start + 1600], now=start / 16000)
+    chunks += segmenter.flush()
+    assert len(chunks) == 4
+    # 맨 처음 조각은 소음 구간을 조금 품을 수 있다 (말소리가 나와야 소음 바닥을 알 수 있어서)
+    assert all(2.0 <= chunk.t1 - chunk.t0 <= 3.4 for chunk in chunks[1:])
+    assert all(chunk.closed for chunk in chunks)
+
+
+def test_drop_repeats_keeps_first_sentence():
+    assert live.drop_repeats("재고를 다시 세어보기로 했어요. 재고를 다시 세어보기로 했어요. 재고를 다") == "재고를 다시 세어보기로 했어요."
+    assert live.drop_repeats("The orders are confirmed. The orders are conf") == "The orders are confirmed."
+    assert live.drop_repeats("네. 네. 알겠습니다.") == "네. 네. 알겠습니다."      # 짧은 말은 건드리지 않는다
+    assert live.drop_repeats("  한 번만 말했어요. ") == "한 번만 말했어요."

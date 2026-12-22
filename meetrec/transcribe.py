@@ -27,7 +27,9 @@ LANGUAGE_NAMES_EN = {"ko": "Korean", "en": "English", "ja": "Japanese", "zh": "C
 
 
 def language_name(code: str) -> str:
-    return t(LANGUAGE_NAMES.get(code, code), LANGUAGE_NAMES_EN.get(code, code))
+    """언어 이름. 섞인 미팅은 'en+ko'처럼 오고 '영어·한국어'로 보여 준다."""
+    codes = [c for c in str(code or "").split("+") if c]
+    return "·".join(t(LANGUAGE_NAMES.get(c, c), LANGUAGE_NAMES_EN.get(c, c)) for c in codes) or str(code)
 
 
 def build_prompts(wcfg: dict, meeting_title: str = "") -> dict[str, str]:
@@ -80,11 +82,17 @@ def run_whisper(wav16k: Path, cfg: dict, meeting_title: str = "") -> tuple[list[
     """전사 결과 (정리된 구간 목록, {"language", "auto", "detection"})."""
     wcfg = cfg["whisper"]
     language = (wcfg.get("language") or "auto").strip().lower()
+    terms_file = str((cfg.get("live") or {}).get("terms_file") or "")
     opts = {
         "model": wcfg["model"],
         "language": language,
         "languages": wcfg.get("languages") or ["ko", "en"],
         "prompts": build_prompts(wcfg, meeting_title),
+        # 맥 전사기(transcribe_worker)가 쓰는 것: 용어표 힌트, 미팅명을 앞에 둔 힌트, 한·영이 섞인 미팅 처리
+        "prompts_base": build_prompts(wcfg, ""),
+        "meeting_title": meeting_title,
+        "terms_file": terms_file,
+        "drop_phrases": wcfg.get("drop_phrases") or [],
     }
     with tempfile.TemporaryDirectory() as td:
         opts_path = Path(td) / "opts.json"
@@ -99,8 +107,28 @@ def run_whisper(wav16k: Path, cfg: dict, meeting_title: str = "") -> tuple[list[
     det = data.get("detection") or {}
     log.info("전사 완료: 구간 %d개, 언어 %s%s", len(data["segments"]), data.get("language"),
              f" (자동 판별 {det.get('scores')}, 구간 {det.get('windows')}개)" if det else "")
-    info = {"language": data.get("language"), "auto": language in ("", "auto"), "detection": det}
-    return clean_segments(data["segments"], wcfg.get("drop_phrases") or []), info
+    info = {"language": data.get("language"), "auto": language in ("", "auto"), "detection": det,
+            "mixed": bool(data.get("mixed"))}
+    segments = clean_segments(data["segments"], wcfg.get("drop_phrases") or [])
+    return fix_terms(segments, terms_file, str(data.get("language") or ""), meeting_title), info
+
+
+def fix_terms(segments: list[dict], terms_file: str, language: str, meeting_title: str = "") -> list[dict]:
+    """전사 구간의 고유명사를 용어표로 바로잡고, 힌트를 그대로 되뇐 구간('미팅.')을 뺀다."""
+    from . import terms as terms_table
+
+    rows = terms_table.load(terms_file) if terms_file else []
+    echoes = {_normalize_text(x) for x in ("미팅", "Meeting", meeting_title) if x}  # i18n: keep
+    out: list[dict] = []
+    for seg in segments:
+        text = seg["text"]
+        if _normalize_text(text) in echoes:
+            continue
+        if rows:
+            lang = seg.get("language") or language.split("+")[0] or "ko"
+            text = terms_table.correct(terms_table.fix(text, rows, lang), rows, lang)
+        out.append({**seg, "text": text})
+    return out
 
 
 def _normalize_text(s: str) -> str:

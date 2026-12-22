@@ -182,25 +182,33 @@ def test_whisper_prompt_order_and_identity_cache():
     engine = WhisperEngine({
         "model": "unused", "languages": ["ko", "en"],
         "prompts": {"ko": "기본 문장.", "en": "Base sentence."},
+        "meeting_title": "주간", "boost": ["Sujin"],
     })
     engine._tokenizer = SimpleNamespace(encode=lambda text: text.split())
     calls = []
 
-    def make_hint(rows, language, count_tokens):
-        calls.append((rows, language))
+    def make_hint(rows, language, count_tokens, budget=0, boost=()):
+        calls.append((language, budget, tuple(boost)))
         assert count_tokens("one two") == 2
         return "민수, GMV" if language == "ko" else "Minsu, GMV"
 
     module = SimpleNamespace(hint=make_hint)
     rows = [{"ko": "민수", "en": "Minsu"}]
-    assert engine._prompt(rows, "ko", module) == "참석자와 용어: 민수, GMV. 기본 문장."
-    assert engine._prompt(rows, "ko", module) == "참석자와 용어: 민수, GMV. 기본 문장."
-    assert len(calls) == 1
-    assert engine._prompt(list(rows), "en", module) == "People and terms: Minsu, GMV. Base sentence."
+    # 미팅명 → 용어 → 기본 문장 순서 (힌트가 '미팅: …'으로 끝나면 받아쓰기가 '미팅.'만 되뇐다)
+    assert engine._prompt(rows, "ko", module) == "미팅: 주간. 참석자와 용어: 민수, GMV. 기본 문장."
+    assert engine._prompt(rows, "ko", module) == "미팅: 주간. 참석자와 용어: 민수, GMV. 기본 문장."
+    assert len(calls) == 1 and calls[0][2] == ("Sujin",)
+    assert calls[0][1] == WhisperEngine.PROMPT_TOKENS - len(" 미팅: 주간. 참석자와 용어: . 기본 문장.".split())
+    assert engine._hint_names == ("민수", "GMV")
+    assert engine._prompt(list(rows), "en", module) == "Meeting: 주간. People and terms: Minsu, GMV. Base sentence."
     assert len(calls) == 2
+    # 다시 받아쓸 때의 후보는 맨 앞, 방금 나온 용어는 그 뒤
+    engine._recent = ["GMV"]
+    engine._prompt(rows, "ko", module, first=("Taeho",))
+    assert calls[-1][2] == ("Taeho", "Sujin", "GMV")
 
     no_terms = []
-    assert engine._prompt(no_terms, "ko", module) == "기본 문장."
+    assert engine._prompt(no_terms, "ko", module) == "미팅: 주간. 기본 문장."
 
 
 def test_whisper_drops_prompt_echo_and_logs_timing(monkeypatch, caplog):
@@ -227,7 +235,7 @@ def test_whisper_drops_prompt_echo_and_logs_timing(monkeypatch, caplog):
         return features
 
     model = SimpleNamespace(
-        dims=SimpleNamespace(n_mels=80), encoder=encoder,
+        dims=SimpleNamespace(n_mels=80, n_audio_ctx=1500), encoder=encoder,
         is_multilingual=True, num_languages=99,
     )
 
@@ -310,13 +318,18 @@ def test_worker_growing_pcm_to_sse_and_clean_stop(tmp_path, caplog):
         "languages": ["ko", "en"],
         "silence_sec": 0.6,
         "max_chunk_sec": 9.0,
+        "interim_sec": 0.01,
         "out_jsonl": str(output),
         "translate": {},
     }
 
-    def fake_transcribe(audio, _options):
+    transcribe_calls = []
+
+    def fake_transcribe(audio, call_options):
         assert audio.dtype == np.float32
-        return "ko", "안녕하세요"
+        interim = bool(call_options.get("interim"))
+        transcribe_calls.append(interim)
+        return "ko", "말하는 중" if interim else "안녕하세요"
 
     def fake_translate(text, target, refs):
         assert text == "안녕하세요"
@@ -354,12 +367,12 @@ def test_worker_growing_pcm_to_sse_and_clean_stop(tmp_path, caplog):
 
     reader = threading.Thread(target=read_events)
     reader.start()
-    voice = (np.ones(48000, dtype=np.int16) * 5000).tobytes()
+    voice = (np.ones(72000, dtype=np.int16) * 5000).tobytes()
     silence = np.zeros(int(48000 * 0.8), dtype=np.int16).tobytes()
     with pcm.open("ab", buffering=0) as file:
         for offset in range(0, len(voice + silence), 24000):
             file.write((voice + silence)[offset:offset + 24000])
-            time.sleep(0.03)
+            time.sleep(0.12)
 
     _wait_until(lambda: any(event.get("type") == "translation" for event in received), timeout=5)
     control_writer.write(json.dumps({"cmd": "stop"}) + "\n")
@@ -374,8 +387,19 @@ def test_worker_growing_pcm_to_sse_and_clean_stop(tmp_path, caplog):
     assert result == [0]
     types = [event.get("type") for event in received]
     assert types.index("sentence") < types.index("translation") < types.index("ended")
+    assert any(event.get("type") == "status" and event.get("interim") is True
+               and event.get("pending") == "말하는 중" for event in received)
+    assert any(event.get("type") == "status" and event.get("interim") is False
+               and not event.get("pending") for event in received)
+    assert transcribe_calls[0] is True
+    assert transcribe_calls[-1] is False
+    assert all(transcribe_calls[index] is True
+               for index in range(transcribe_calls.index(False)))
     rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     assert [row["type"] for row in rows] == ["sentence", "translation"]
     assert rows[1]["text"] == "Hello."
+    assert rows[0]["lat_ms"] >= 0
+    assert set(rows[1]["stages"]) == {"close", "queue", "asr", "hold", "tr_queue", "tr"}
+    assert all(value >= 0 for value in rows[1]["stages"].values())
     assert any("live translate" in record.message and "refs=0" in record.message
                for record in caplog.records)

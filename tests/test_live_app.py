@@ -36,8 +36,12 @@ def test_live_config_defaults_and_paths(tmp_path, monkeypatch):
     assert cfg["live"] == {
         "terms_file": str(tmp_path / "terms.csv"),
         "translate": {"enabled": True, "server": "llama-server", "model": str(first)},
-        "silence_sec": 0.6,
+        "silence_sec": 0.5,
         "max_chunk_sec": 9.0,
+        "interim_sec": 1.2,
+        "context_margin_sec": 2.0,
+        "soft_cut_sec": 4.0,
+        "soft_pause_sec": 0.25,
     }
 
 

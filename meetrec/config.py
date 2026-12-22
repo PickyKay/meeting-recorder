@@ -87,8 +87,12 @@ DEFAULTS: dict = {
     "live": {
         "terms_file": "",
         "translate": {"enabled": True, "server": "llama-server", "model": ""},
-        "silence_sec": 0.6,
+        "silence_sec": 0.5,
         "max_chunk_sec": 9.0,
+        "interim_sec": 1.2,
+        "context_margin_sec": 2.0,  # 말하는 중 미리 보기는 말 길이 + 이 여유(초)만큼만 읽어 빠르게. 0이면 늘 30초 분량
+        "soft_cut_sec": 4.0,
+        "soft_pause_sec": 0.25,
     },
     "mail": {"max_attachment_mb": 18},
     "labels": {

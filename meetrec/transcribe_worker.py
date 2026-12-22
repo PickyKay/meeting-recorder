@@ -82,6 +82,81 @@ def detect_language(audio, model_path: str, candidates: list[str], windows: int 
     return choose_language(probs, candidates, fallback=(candidates or ["ko"])[0])
 
 
+def is_mixed(detection: dict | None, candidates: list[str]) -> bool:
+    """한 미팅에 두 언어가 섞였는지: 들어 본 30초 구간(최대 8곳) 가운데 둘째 언어가 1곳 이상이고 10% 이상.
+
+    (2곳 이상으로 잡았더니 영어가 한 대목에 몰린 미팅을 놓쳤다. 섞였다고 잘못 봐도 조각마다 언어를 판별하므로 손해가 작다.)
+    """
+    votes = (detection or {}).get("votes") or {}
+    counts = sorted((int(votes.get(c, 0)) for c in candidates), reverse=True)
+    windows = int((detection or {}).get("windows") or 0)
+    return len(counts) >= 2 and counts[1] >= 1 and counts[1] >= 0.10 * max(windows, 1)
+
+
+def transcribe_chunks(audio, opts: dict) -> tuple[list[dict], str]:
+    """한·영이 섞인 미팅: 말이 끊기는 곳마다 잘라 조각마다 언어를 판별해 받아쓴다 (실시간 번역과 같은 방식).
+
+    한 언어로 통째로 받아쓰면 다른 언어로 말한 부분이 엉뚱한 글자가 된다.
+    돌려주는 값: (구간 목록, 'en+ko'처럼 많이 쓴 순서의 언어)
+    """
+    import numpy as np
+
+    from meetrec.live import Segmenter
+    from meetrec.live_worker import WhisperEngine
+
+    engine = WhisperEngine({
+        "model": opts["model"],
+        "languages": opts.get("languages") or ["ko", "en"],
+        "prompts": opts.get("prompts_base") or {},
+        "meeting_title": opts.get("meeting_title") or "",
+        "terms_file": opts.get("terms_file") or "",
+        "drop_phrases": opts.get("drop_phrases") or [],
+    })
+    segmenter = Segmenter(silence_sec=0.6, max_chunk_sec=15.0)
+    audio = np.asarray(audio, dtype=np.float32)
+    chunks = []
+    block = 60 * SAMPLE_RATE
+    for start in range(0, len(audio), block):
+        chunks.extend(segmenter.feed(audio[start:start + block], 0.0))
+    chunks.extend(segmenter.flush())
+    segments: list[dict] = []
+    seconds: dict[str, float] = {}
+    for chunk in chunks:
+        language, text = engine(chunk.audio, {})
+        if not text:
+            continue
+        seconds[language] = seconds.get(language, 0.0) + (chunk.t1 - chunk.t0)
+        segments.append({"start": float(chunk.t0), "end": float(chunk.t1), "text": text, "language": language,
+                         "no_speech_prob": 0.0, "avg_logprob": 0.0})
+    total = sum(seconds.values()) or 1.0
+    used = [lang for lang, sec in sorted(seconds.items(), key=lambda kv: -kv[1]) if sec >= 0.1 * total]
+    return segments, "+".join(used)
+
+
+def build_prompt(opts: dict, language: str) -> str | None:
+    """한 언어로 받아쓸 때의 힌트: 미팅명 → 용어표 이름 → 기본 문장. (힌트가 '미팅: …'으로 끝나면 '미팅.'만 되뇐다)"""
+    base = ((opts.get("prompts_base") or {}).get(language) or "").strip()
+    if not opts.get("prompts_base"):
+        return (opts.get("prompts") or {}).get(language) or None
+    title = str(opts.get("meeting_title") or "").strip()
+    if title:
+        title = f"미팅: {title}." if language == "ko" else f"Meeting: {title}."  # i18n: keep
+    hint = ""
+    if opts.get("terms_file"):
+        from mlx_whisper.tokenizer import get_tokenizer
+
+        from meetrec import terms
+
+        rows = terms.load(opts["terms_file"])
+        if rows:
+            tokenizer = get_tokenizer(multilingual=True)
+            count = lambda text: len(tokenizer.encode(text))  # noqa: E731
+            prefix = "참석자와 용어" if language == "ko" else "People and terms"  # i18n: keep
+            names = terms.hint(rows, language, count, budget=max(0, 220 - count(f" {title} {prefix}: . {base}")))
+            hint = f"{prefix}: {names}." if names else ""
+    return " ".join(part for part in (title, hint, base) if part) or None
+
+
 def main() -> int:
     wav, out_json, opts_json = sys.argv[1], sys.argv[2], sys.argv[3]
     with open(opts_json, encoding="utf-8") as f:
@@ -91,11 +166,17 @@ def main() -> int:
 
     audio = load_wav(wav)
     language = (opts.get("language") or "auto").strip().lower()
+    candidates = opts.get("languages") or ["ko", "en"]
     detection = None
     if language in ("", "auto"):
-        language, detection = detect_language(audio, opts["model"], opts.get("languages") or ["ko", "en"])
-    prompts = opts.get("prompts") or {}
-    prompt = prompts.get(language) or None  # 언어별 힌트 문장 (없는 언어면 힌트 없이)
+        language, detection = detect_language(audio, opts["model"], candidates)
+        if is_mixed(detection, candidates):
+            segments, languages = transcribe_chunks(audio, opts)
+            with open(out_json, "w", encoding="utf-8") as f:
+                json.dump({"language": languages or language, "mixed": True, "detection": detection,
+                           "segments": segments}, f, ensure_ascii=False)
+            return 0
+    prompt = build_prompt(opts, language)  # 언어별 힌트 문장 (없는 언어면 힌트 없이)
 
     result = mlx_whisper.transcribe(
         audio,

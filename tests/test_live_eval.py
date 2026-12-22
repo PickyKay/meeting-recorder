@@ -40,7 +40,39 @@ def test_main_silence_default_and_override(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", base)
     assert live_eval.main() == 0
     assert received[-1].silence_sec == 0.6
+    assert received[-1].gap_min == 0.7
+    assert received[-1].gap_max == 1.6
+    assert received[-1].max_chunk_sec == 9.0
+    assert received[-1].soft_cut_sec == 0.0
+    assert received[-1].soft_pause_sec == 0.25
+    assert received[-1].interim_sec == 1.0
 
     monkeypatch.setattr(sys, "argv", [*base, "--silence-sec", "0.9"])
     assert live_eval.main() == 0
     assert received[-1].silence_sec == 0.9
+
+
+def test_build_results_reports_first_source_and_stage_latencies():
+    rows = [_row(1, 0, 1)]
+    rows[0].update(first_wall=10.0, end_wall=12.0)
+    events = [
+        {"type": "status", "pending": "중간 원문", "received_at": 10.4},
+        {"type": "sentence", "id": 1, "t0": 0, "t1": 1, "lang": "ko",
+         "text": "완성 원문", "at": 12.1, "received_at": 12.2, "lat_ms": 100},
+        {"type": "translation", "id": 1, "text": "source", "at": 12.3,
+         "received_at": 12.35,
+         "stages": {"close": 10, "queue": 20, "asr": 30, "hold": 40,
+                    "tr_queue": 50, "tr": 60}},
+    ]
+
+    results, totals = live_eval.build_results(rows, events)
+
+    assert results[0]["first_text_ms"] == 400
+    assert results[0]["source_ms"] == 200
+    assert totals["first_text_ms"] == {"median": 400, "max": 400}
+    assert totals["source_ms"] == {"median": 200, "max": 200}
+    assert totals["stages"]["asr"] == {"median": 30, "max": 30}
+    assert totals["stages"]["sse"] == {"median": 50, "max": 50}
+    report = live_eval.report_markdown(results, totals)
+    assert "First text median / max: 400 / 400 ms" in report
+    assert "| sse | 50 | 50 |" in report

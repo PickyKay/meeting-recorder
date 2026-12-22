@@ -1275,6 +1275,9 @@ class MeetingRecorderApp(rumps.App):
             from meetrec.live import LiveSession
 
             title = (self.job.data.get("meeting") or {}).get("title") or t("미팅", "Meeting")
+            attendees = (self.job.data.get("meeting") or {}).get("attendees") or []
+            boost = [part for a in attendees
+                     for part in (*str(a.get("name") or "").split(), str(a.get("email") or "").split("@")[0]) if part]
             session = LiveSession(
                 self.job.dir,
                 self.job.file(PCM),
@@ -1282,6 +1285,7 @@ class MeetingRecorderApp(rumps.App):
                 self.cfg,
                 title,
                 lambda: AppHelper.callAfter(self.push_console),
+                boost=boost,  # 캘린더 참석자 이름을 받아쓰기 힌트 앞쪽에
             )
             self.live = session
             session.start()

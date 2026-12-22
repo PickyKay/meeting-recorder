@@ -173,9 +173,10 @@
       updateRecent();
     }
     function setStatus(data) {
-      $("#pendingText").textContent = data.pending || "";
+      const pending = data.pending || "";
+      if ($("#pendingText").textContent !== pending) $("#pendingText").textContent = pending;
       $("#listening").classList.toggle("hidden", !data.speaking);
-      $("#pending").classList.toggle("hidden", !data.pending && !data.speaking);
+      $("#pending").classList.toggle("hidden", !pending && !data.speaking);
       if (stick) scrollBottom();
     }
     function finish() {

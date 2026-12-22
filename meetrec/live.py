@@ -88,6 +88,7 @@ class Chunk(NamedTuple):
     audio: np.ndarray
     end_wall: float
     closed: bool
+    closed_wall: float
 
 
 class _Frame(NamedTuple):
@@ -104,43 +105,85 @@ class Segmenter:
     RATE = 16000
     FRAME = 320
 
-    def __init__(self, silence_sec: float = 0.6, max_chunk_sec: float = 9.0):
+    def __init__(self, silence_sec: float = 0.6, max_chunk_sec: float = 9.0,
+                 soft_cut_sec: float = 0.0, soft_pause_sec: float = 0.25):
         self.silence_sec = silence_sec
         self.max_chunk_sec = max_chunk_sec
+        self.soft_cut_sec = soft_cut_sec
+        self.soft_pause_sec = soft_pause_sec
+        self._lock = threading.Lock()
         self._buffer = np.empty(0, dtype=np.float32)
         self._frame_index = 0
         self._noise: deque[float] = deque(maxlen=250)
+        # 최근 15초의 모든 프레임 소리 크기. 회의실 소음이 커도 그 바닥(가장 조용한 10%)을 기준으로 쉼을 찾는다.
+        self._levels: deque[float] = deque(maxlen=750)
+        self._floor = 0.0
+        self._floor_age = 10
         # 시작 확인용 3 frame 앞에도 0.2초를 온전히 남긴다.
         self._pre: deque[_Frame] = deque(maxlen=13)
         self._candidate = 0
         self._active: list[_Frame] = []
         self._quiet = 0
         self._last_voice_wall = 0.0
+        self._last_now = 0.0
         # ponytail: energy VAD, noisy rooms cut at max_chunk_sec; upgrade path = a model VAD.
 
     @property
     def speaking(self) -> bool:
-        return bool(self._active or self._candidate)
+        with self._lock:
+            return bool(self._active or self._candidate)
+
+    @property
+    def pausing(self) -> bool:
+        """말하다가 방금 멈춘 상태(0.15초 넘게 조용함): 곧 발화가 끝날 수 있다."""
+        with self._lock:
+            return bool(self._active) and self._quiet >= 8
+
+    def active(self) -> tuple[float, np.ndarray] | None:
+        """현재 진행 중인 발화의 시작 시각과 오디오 복사본을 돌려준다."""
+        with self._lock:
+            if not self._active:
+                return None
+            audio = np.concatenate([frame.audio for frame in self._active]).astype(
+                np.float32, copy=False)
+            return self._active[0].index * 0.02, audio.copy()
 
     def _threshold(self) -> float:
+        """말소리로 볼 기준. 조용한 방은 0.004, 소음이 있는 방은 최근 소리의 바닥보다 1.8배 큰 소리.
+
+        (바닥을 '말이 아닌 프레임'에서만 재면, 소음이 0.004보다 큰 방에서는 모든 프레임이 말로 보여 바닥을 영영 못 잰다.
+        실제 회의에서 그렇게 되어 모든 발화가 최대 길이에서 강제로 끊겼다.)
+        """
+        if len(self._levels) >= 100:  # 2초 이상 모였을 때
+            self._floor_age += 1
+            if self._floor_age >= 10:
+                low, high = np.percentile(self._levels, [10, 90])
+                # 크기 변화가 거의 없는 소리(일정한 소음·신호음)에서는 바닥을 알 수 없다: 예전 방식으로
+                self._floor = float(low) if high >= 2.5 * low else 0.0
+                self._floor_age = 0
+            if self._floor:
+                return max(0.004, 1.8 * self._floor)
         noise = float(np.median(self._noise)) if self._noise else 0.0
         return max(0.004, 3.0 * noise)
 
     def feed(self, samples: np.ndarray, now: float) -> list[Chunk]:
-        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if len(samples):
-            self._buffer = np.concatenate((self._buffer, samples))
-        chunks: list[Chunk] = []
-        while len(self._buffer) >= self.FRAME:
-            audio, self._buffer = self._buffer[:self.FRAME], self._buffer[self.FRAME:]
-            rms = float(np.sqrt(np.mean(audio * audio)))
-            voiced = rms > self._threshold()
-            frame = _Frame(self._frame_index, audio.copy(), rms, voiced, now)
-            self._frame_index += 1
-            if not voiced:
-                self._noise.append(rms)
-            chunks.extend(self._accept(frame))
-        return chunks
+        with self._lock:
+            self._last_now = now
+            samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if len(samples):
+                self._buffer = np.concatenate((self._buffer, samples))
+            chunks: list[Chunk] = []
+            while len(self._buffer) >= self.FRAME:
+                audio, self._buffer = self._buffer[:self.FRAME], self._buffer[self.FRAME:]
+                rms = float(np.sqrt(np.mean(audio * audio)))
+                self._levels.append(rms)
+                voiced = rms > self._threshold()
+                frame = _Frame(self._frame_index, audio.copy(), rms, voiced, now)
+                self._frame_index += 1
+                if not voiced:
+                    self._noise.append(rms)
+                chunks.extend(self._accept(frame))
+            return chunks
 
     def _accept(self, frame: _Frame) -> list[Chunk]:
         if not self._active:
@@ -163,19 +206,27 @@ class Segmenter:
             self._last_voice_wall = frame.wall
         else:
             self._quiet += 1
+        soft_pause_frames = max(1, int(np.ceil(self.soft_pause_sec / 0.02)))
+        soft_cut_frames = max(1, int(np.ceil(self.soft_cut_sec / 0.02)))
+        if (self.soft_cut_sec > 0 and len(self._active) >= soft_cut_frames and
+                self._quiet >= soft_pause_frames):
+            return self._cut_pause(closed=False)
         silence_frames = max(1, int(np.ceil(self.silence_sec / 0.02)))
         if self._quiet >= silence_frames:
-            last_voice = max((i for i, item in enumerate(self._active) if item.voiced), default=-1)
-            cut = min(len(self._active), last_voice + 1 + int(np.ceil(0.15 / 0.02)))
-            chunk = self._make_chunk(self._active[:cut], closed=True)
-            trailing = self._active[cut:]
-            self._active = []
-            self._candidate = 0
-            self._quiet = 0
-            self._pre.clear()
-            self._pre.extend(trailing[-self._pre.maxlen:])
-            return [chunk] if chunk else []
+            return self._cut_pause(closed=True)
         return self._cut_max()
+
+    def _cut_pause(self, closed: bool) -> list[Chunk]:
+        last_voice = max((i for i, item in enumerate(self._active) if item.voiced), default=-1)
+        cut = min(len(self._active), last_voice + 1 + int(np.ceil(0.15 / 0.02)))
+        chunk = self._make_chunk(self._active[:cut], closed=closed)
+        trailing = self._active[cut:]
+        self._active = []
+        self._candidate = 0
+        self._quiet = 0
+        self._pre.clear()
+        self._pre.extend(trailing[-self._pre.maxlen:])
+        return [chunk] if chunk else []
 
     def _cut_max(self) -> list[Chunk]:
         max_frames = max(1, int(self.max_chunk_sec / 0.02))
@@ -196,31 +247,31 @@ class Segmenter:
             self._quiet += 1
         return [chunk] if chunk else []
 
-    @staticmethod
-    def _make_chunk(frames: list[_Frame], closed: bool) -> Chunk | None:
+    def _make_chunk(self, frames: list[_Frame], closed: bool) -> Chunk | None:
         voiced = [frame for frame in frames if frame.voiced]
         if len(voiced) < 15:
             return None
         audio = np.concatenate([frame.audio for frame in frames]).astype(np.float32, copy=False)
         return Chunk(frames[0].index * 0.02, (frames[-1].index + 1) * 0.02,
-                     audio, voiced[-1].wall, closed)
+                     audio, voiced[-1].wall, closed, self._last_now)
 
     def flush(self) -> list[Chunk]:
-        if len(self._buffer):
-            padded = np.pad(self._buffer, (0, self.FRAME - len(self._buffer)))
-            self._buffer = np.empty(0, dtype=np.float32)
-            rms = float(np.sqrt(np.mean(padded * padded)))
-            frame = _Frame(self._frame_index, padded, rms, rms > self._threshold(),
-                           self._last_voice_wall)
-            self._frame_index += 1
-            if self._active:
-                self._active.append(frame)
-        chunk = self._make_chunk(self._active, closed=True) if self._active else None
-        self._active = []
-        self._pre.clear()
-        self._candidate = 0
-        self._quiet = 0
-        return [chunk] if chunk else []
+        with self._lock:
+            if len(self._buffer):
+                padded = np.pad(self._buffer, (0, self.FRAME - len(self._buffer)))
+                self._buffer = np.empty(0, dtype=np.float32)
+                rms = float(np.sqrt(np.mean(padded * padded)))
+                frame = _Frame(self._frame_index, padded, rms, rms > self._threshold(),
+                               self._last_voice_wall)
+                self._frame_index += 1
+                if self._active:
+                    self._active.append(frame)
+            chunk = self._make_chunk(self._active, closed=True) if self._active else None
+            self._active = []
+            self._pre.clear()
+            self._candidate = 0
+            self._quiet = 0
+            return [chunk] if chunk else []
 
 
 _KO_CONNECTIVE_ENDINGS = (
@@ -257,12 +308,26 @@ def _unfinished(text: str, lang: str) -> bool:
     return False
 
 
+def drop_repeats(text: str) -> str:
+    """같은 말을 되풀이한 받아쓰기에서 처음 것만 남긴다 ("가요. 가요. 가" → "가요.")."""
+    text = text.strip()
+    head = text[:12]
+    if len(head) >= 8:
+        again = text.find(head, len(head))
+        if again > 0:
+            text = text[:again].strip()
+    return text
+
+
 def is_prompt_echo(text: str, prompt: str | None) -> bool:
     """구두점을 뺀 전사문이 Whisper prompt 자체인지 확인한다."""
     normalized = "".join(char.casefold() for char in text if char.isalnum())
     prompt_normalized = "".join(char.casefold() for char in (prompt or "") if char.isalnum())
     # 20자 미만은 거르지 않는다: "TikTok Shop"처럼 용어 하나만 말한 진짜 발화일 수 있다.
     return len(normalized) >= 20 and normalized in prompt_normalized
+
+
+_ABBREVIATIONS = frozenset("dr mr mrs ms st vs etc inc ltd co no jr sr prof approx p.m a.m e.g i.e".split())
 
 
 class SentenceAssembler:
@@ -305,6 +370,8 @@ class SentenceAssembler:
             prefix = text[start:index].rstrip()
             if char == "." and prefix and len(prefix.split()[-1]) == 1 and prefix.split()[-1].isupper():
                 continue
+            if char == "." and prefix and prefix.split()[-1].lower() in _ABBREVIATIONS:
+                continue  # Dr. Kim, Mr. Lee, vs. 처럼 줄임말의 점
             if index + 1 < len(text) and not text[index + 1].isspace():
                 continue
             ends.append(index + 1)
@@ -436,7 +503,7 @@ class LiveSession:
     """앱에서 실시간 전사 worker 프로세스를 관리한다."""
 
     def __init__(self, job_dir: str | Path, pcm_path: str | Path, samplerate: int, cfg: dict,
-                 meeting_title: str, on_change: Callable[[], None]):
+                 meeting_title: str, on_change: Callable[[], None], boost: list[str] | None = None):
         from .config import DATA_DIR
 
         self.job_dir = Path(job_dir)
@@ -470,11 +537,18 @@ class LiveSession:
             "port": 0,
             "model": whisper.get("model", "mlx-community/whisper-large-v3-turbo"),
             "languages": whisper.get("languages") or ["ko", "en"],
-            "prompts": build_prompts(whisper, meeting_title),
+            # 미팅명은 힌트 맨 앞에 따로 둔다: "미팅: …"으로 끝나는 힌트는 받아쓰기가 "미팅."만 되풀이하게 만든다
+            "prompts": build_prompts(whisper, ""),
+            "meeting_title": meeting_title,
+            "boost": [str(name) for name in (boost or []) if name],
             "drop_phrases": whisper.get("drop_phrases") or [],
             "terms_file": str(terms_file),
-            "silence_sec": live_config.get("silence_sec", 0.6),
+            "silence_sec": live_config.get("silence_sec", 0.5),
             "max_chunk_sec": live_config.get("max_chunk_sec", 9.0),
+            "interim_sec": live_config.get("interim_sec", 1.2),
+            "context_margin_sec": live_config.get("context_margin_sec", 2.0),
+            "soft_cut_sec": live_config.get("soft_cut_sec", 4.0),
+            "soft_pause_sec": live_config.get("soft_pause_sec", 0.25),
             "translate": {
                 "model": str(model) if enabled else "",
                 "server": translate.get("server") or "llama-server",

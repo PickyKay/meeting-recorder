@@ -107,8 +107,9 @@ def meeting_info_text(job: dict, label_names: list[str]) -> str:
         from .transcribe import language_name
 
         name = language_name(tr["language"])
-        lines.append(t(f"전사 언어: {name}" + (" (자동 판별)" if tr.get("auto") else ""),
-                       f"Transcription language: {name}" + (" (auto-detected)" if tr.get("auto") else "")))
+        how_ko = " (문장마다 자동 판별)" if tr.get("mixed") else (" (자동 판별)" if tr.get("auto") else "")  # i18n: keep
+        how_en = " (auto-detected per sentence)" if tr.get("mixed") else (" (auto-detected)" if tr.get("auto") else "")
+        lines.append(t(f"전사 언어: {name}{how_ko}", f"Transcription language: {name}{how_en}"))
 
     check = rec.get("audio_check") or {}
     warnings = []
