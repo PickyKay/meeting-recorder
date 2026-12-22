@@ -87,7 +87,10 @@ DEFAULTS: dict = {
     },
     "live": {
         "terms_file": "",
-        "translate": {"enabled": True, "server": "llama-server", "model": ""},
+        "translate": {
+            "enabled": True, "server": "llama-server", "model": "",
+            "claude_timeout_sec": 4.5, "claude_rotate_every": 40,
+        },
         "silence_sec": 0.5,
         "max_chunk_sec": 9.0,
         "interim_sec": 1.2,

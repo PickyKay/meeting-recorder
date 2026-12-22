@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import functools
 import json
 import logging
 import os
@@ -54,6 +55,16 @@ log = logging.getLogger("app")
 
 _APP = None  # 실행 중인 MeetingRecorderApp (Dock 이벤트를 넘겨주기 위해)
 _ACTIONS: dict = {}  # Dock 메뉴·앱 메뉴 항목 → 콜백
+
+
+@functools.lru_cache(maxsize=1)
+def _claude_available() -> bool:
+    """Finder에서 실행한 앱의 짧은 PATH도 보완해 Claude Code 설치를 확인한다."""
+    paths = (os.environ.get("PATH") or "").split(os.pathsep)
+    for path in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")):
+        if path not in paths:
+            paths.append(path)
+    return bool(shutil.which("claude", path=os.pathsep.join(path for path in paths if path)))
 
 
 class MeetRecAppDelegate(_rumps_impl.NSApp):
@@ -1056,6 +1067,7 @@ class MeetingRecorderApp(rumps.App):
             mode, mode_reason = self._detect_mode()
             self._console_mode = mode
         audio = self._resolve_audio(mode=mode)
+        live_state = self.live.state() if self.live else {"state": "off", "engine": ""}
         state = {
             "lang": i18n.lang(),
             "app_name": i18n.app_name(),
@@ -1103,7 +1115,10 @@ class MeetingRecorderApp(rumps.App):
             "capture_permission": self._capture_permission() if self._capture_mode() == "tap" else "granted",
             "live": {
                 "enabled": prefs.live_enabled(),
-                **(self.live.state() if self.live else {"state": "off"}),
+                "engine": prefs.live_engine(),
+                "engine_in_use": str(live_state.get("engine") or ""),
+                "claude_available": _claude_available(),
+                **{key: value for key, value in live_state.items() if key != "engine"},
             },
         }
         if self._toast:
@@ -1230,6 +1245,8 @@ class MeetingRecorderApp(rumps.App):
                 self._start_live_session()
             elif not on:
                 self._stop_live_session()
+        elif action == "set_live_engine":
+            prefs.set_live_engine(str(msg.get("value") or ""))
         elif action == "set_share":
             if self.live:
                 self.live.set_share(bool(msg.get("on")))
@@ -1325,6 +1342,7 @@ class MeetingRecorderApp(rumps.App):
                 title,
                 lambda: AppHelper.callAfter(self.push_console),
                 boost=boost,  # 캘린더 참석자 이름을 받아쓰기 힌트 앞쪽에
+                engine=prefs.live_engine(),
             )
             self.live = session
             session.start()

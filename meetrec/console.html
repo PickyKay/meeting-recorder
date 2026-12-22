@@ -98,6 +98,7 @@
   .live { display: grid; gap: 8px; }
   .live-title { font-weight: 600; }
   .live-status { color: var(--muted); font-size: 12px; }
+  .live-engine { width: 100%; }
   .live-share { display: grid; grid-template-columns: 104px 1fr; gap: 10px; align-items: center; }
   .live-share img { width: 104px; height: 104px; border-radius: 6px; background: #fff; image-rendering: pixelated; }
   .live-url { user-select: text; overflow-wrap: anywhere; font-size: 12px; }
@@ -177,10 +178,17 @@
 
   <section class="card live" id="liveCard">
     <label class="row live-title"><input type="checkbox" id="liveEnabled"> <span data-en="Live translation (KO↔EN)">실시간 번역 (한↔영)</span></label>
+    <select class="live-engine" id="liveEngine">
+      <option value="local" data-en="On this Mac (no internet)">맥 안에서 번역 (인터넷 불필요)</option>
+      <option value="claude:fable" data-en="Claude Fable · most accurate">Claude Fable · 가장 정확</option>
+      <option value="claude:sonnet" data-en="Claude Sonnet">Claude Sonnet</option>
+      <option value="claude:haiku" data-en="Claude Haiku · fastest">Claude Haiku · 가장 빠름</option>
+    </select>
+    <div class="hint" id="liveEngineNote" hidden></div>
     <div class="hint" data-en="Create captions while recording and view them on phones and laptops on the same Wi-Fi.">녹음하면서 자막을 만들고, 같은 와이파이의 휴대폰·노트북에서도 볼 수 있어요.</div>
     <div id="liveControls" hidden>
       <div class="row">
-        <span class="live-status" id="liveStatus"></span><span class="spacer"></span>
+        <span class="live-status" id="liveStatus"></span><span class="live-status" id="liveFallback" hidden></span><span class="spacer"></span>
         <button id="openLive" data-en="Open translation">번역 화면 열기</button>
       </div>
       <label class="row small" style="margin-top:8px"><input type="checkbox" id="shareLive"> <span data-en="Share on same Wi-Fi">같은 와이파이에 공유</span> <span id="sharePending" data-en="Opening…" hidden>여는 중…</span></label>
@@ -396,6 +404,15 @@ window.render = function (state) {
   // 실시간 번역
   $("liveCard").hidden = pc !== "맥" && pc !== "Mac";
   $("liveEnabled").checked = !!live.enabled;
+  const selectedEngine = live.engine || "local";
+  $("liveEngine").value = selectedEngine;
+  $("liveEngine").querySelectorAll('option[value^="claude:"]').forEach((option) => {
+    option.disabled = !live.claude_available;
+  });
+  $("liveEngineNote").hidden = !selectedEngine.startsWith("claude:");
+  $("liveEngineNote").textContent = live.claude_available
+    ? T("받아쓴 글자만 Claude로 보내요. 음성은 맥 밖으로 나가지 않아요. Claude 사용량을 써요. 다음 녹음부터 적용돼요.", "Only the transcribed text is sent to Claude. Audio never leaves this Mac. Uses your Claude usage. Applies from the next recording.")
+    : T("claude 명령을 찾지 못했어요 (Claude Code 설치·로그인 필요)", "claude command not found (install and sign in to Claude Code)");
   const hasLive = !!rec && live.state !== "off";
   $("liveControls").hidden = !hasLive;
   if (hasLive) {
@@ -406,6 +423,8 @@ window.render = function (state) {
       : translator === "error" ? T("번역 엔진 오류 — 받아쓰기만", "Translation engine error — transcription only")
       : translator === "starting" ? T("받아쓰기 준비됨 · 번역 엔진 준비 중…", "Transcription ready · Translation engine starting…")
       : live.state === "ready" ? T("실시간 받아쓰기·번역 중", "Live transcription and translation") : T("종료 중…", "Stopping…");
+    $("liveFallback").hidden = !(selectedEngine.startsWith("claude:") && live.engine_in_use === "local");
+    $("liveFallback").textContent = T("지금은 맥 안 번역으로 대신하는 중", "Using on-device translation for now");
     $("openLive").disabled = !live.url;
     const share = live.share || {};
     $("shareLive").checked = !!share.on;
@@ -563,6 +582,7 @@ $("startBtn").onclick = () => send({ action: "start", key: selected, mode: S ? S
 $("stopBtn").onclick = () => send({ action: "stop" });
 $("pauseBtn").onclick = () => send({ action: S && S.recording && S.recording.paused ? "resume" : "pause" });
 $("liveEnabled").onchange = (e) => send({ action: "set_live", on: e.target.checked });
+$("liveEngine").onchange = (e) => send({ action: "set_live_engine", value: e.target.value });
 $("shareLive").onchange = (e) => send({ action: "set_share", on: e.target.checked });
 $("openLive").onclick = () => send({ action: "open_live" });
 $("copyLive").onclick = () => send({ action: "copy_share" });

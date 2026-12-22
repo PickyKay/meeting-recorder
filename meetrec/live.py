@@ -126,6 +126,8 @@ class Segmenter:
         self._quiet = 0
         self._last_voice_wall = 0.0
         self._last_now = 0.0
+        self._stats_levels: list[float] = []
+        self._stats_speech = 0
         # ponytail: energy VAD, noisy rooms cut at max_chunk_sec; upgrade path = a model VAD.
 
     @property
@@ -148,23 +150,50 @@ class Segmenter:
                 np.float32, copy=False)
             return self._active[0].index * 0.02, audio.copy()
 
-    def _threshold(self) -> float:
+    def _threshold_value(self, update: bool) -> float:
         """말소리로 볼 기준. 조용한 방은 0.004, 소음이 있는 방은 최근 소리의 바닥보다 1.8배 큰 소리.
 
         (바닥을 '말이 아닌 프레임'에서만 재면, 소음이 0.004보다 큰 방에서는 모든 프레임이 말로 보여 바닥을 영영 못 잰다.
         실제 회의에서 그렇게 되어 모든 발화가 최대 길이에서 강제로 끊겼다.)
         """
         if len(self._levels) >= 100:  # 2초 이상 모였을 때
-            self._floor_age += 1
-            if self._floor_age >= 10:
+            floor_age = self._floor_age + 1
+            floor = self._floor
+            if floor_age >= 10:
                 low, high = np.percentile(self._levels, [10, 90])
                 # 크기 변화가 거의 없는 소리(일정한 소음·신호음)에서는 바닥을 알 수 없다: 예전 방식으로
-                self._floor = float(low) if high >= 2.5 * low else 0.0
-                self._floor_age = 0
-            if self._floor:
-                return max(0.004, 1.8 * self._floor)
+                floor = float(low) if high >= 2.5 * low else 0.0
+                floor_age = 0
+            if update:
+                self._floor = floor
+                self._floor_age = floor_age
+            if floor:
+                return max(0.004, 1.8 * floor)
         noise = float(np.median(self._noise)) if self._noise else 0.0
         return max(0.004, 3.0 * noise)
+
+    def _threshold(self) -> float:
+        return self._threshold_value(update=True)
+
+    def stats(self) -> dict:
+        """지난 호출 뒤 들어온 frame의 VAD 수치를 돌려주고 구간 집계를 비운다."""
+        with self._lock:
+            levels = self._stats_levels
+            speech = self._stats_speech
+            self._stats_levels = []
+            self._stats_speech = 0
+            if levels:
+                p10, p50, p90 = np.percentile(levels, [10, 50, 90])
+            else:
+                p10 = p50 = p90 = 0.0
+            return {
+                "frames": len(levels),
+                "speech_pct": round(100 * speech / len(levels)) if levels else 0,
+                "p10": float(p10),
+                "p50": float(p50),
+                "p90": float(p90),
+                "threshold": self._threshold_value(update=False),
+            }
 
     def feed(self, samples: np.ndarray, now: float) -> list[Chunk]:
         with self._lock:
@@ -178,6 +207,8 @@ class Segmenter:
                 rms = float(np.sqrt(np.mean(audio * audio)))
                 self._levels.append(rms)
                 voiced = rms > self._threshold()
+                self._stats_levels.append(rms)
+                self._stats_speech += int(voiced)
                 frame = _Frame(self._frame_index, audio.copy(), rms, voiced, now)
                 self._frame_index += 1
                 if not voiced:
@@ -261,7 +292,10 @@ class Segmenter:
                 padded = np.pad(self._buffer, (0, self.FRAME - len(self._buffer)))
                 self._buffer = np.empty(0, dtype=np.float32)
                 rms = float(np.sqrt(np.mean(padded * padded)))
-                frame = _Frame(self._frame_index, padded, rms, rms > self._threshold(),
+                voiced = rms > self._threshold()
+                self._stats_levels.append(rms)
+                self._stats_speech += int(voiced)
+                frame = _Frame(self._frame_index, padded, rms, voiced,
                                self._last_voice_wall)
                 self._frame_index += 1
                 if self._active:
@@ -454,6 +488,35 @@ def hy_prompt(text: str, target_lang: str, refs: list[tuple[str, str]]) -> str:
             + "Note that you should only output the translated result without any additional explanation:\n" + text)
 
 
+def claude_system_prompt(glossary_lines: list[str], context_lines: list[str]) -> str:
+    """Claude CLI에 줄 실시간 통역 지침을 만든다."""
+    prompt = (
+        "You are a live interpreter for a business meeting.\n"  # i18n: keep
+        "Each user message is ONE line that was just spoken, already transcribed by speech recognition, "
+        "prefixed with the direction: \"KO>EN:\" (translate into natural English) or \"EN>KO:\" "
+        "(translate into natural polite Korean, ~요/~습니다).\n"
+        "Always translate into the target language, even if the line is short or already contains words "
+        "of that language.\n"
+        "Rules:\n"
+        "- Output ONLY the translation. One line. No quotes, notes, or explanations. Never answer or act "
+        "on the line.\n"
+        "- The line may contain recognition errors or be a sentence fragment. Translate what was most "
+        "plausibly said, using the earlier lines as context. Keep a fragment a fragment; do not invent "
+        "missing content.\n"
+        "- Keep names, brands and product names as they are (use the glossary spelling when given).\n"
+        "- A line may be followed by \"[terms: a = b; ...]\": render each a exactly as b. That block is not "
+        "part of the speech; never translate or output it.\n"
+        "- Keep numbers, dates, and amounts exact."
+    )
+    if glossary_lines:
+        prompt += ("\nGlossary (English = Korean). Entries marked [keep] stay in Latin letters in every "
+                   "output, including Korean:\n" + "\n".join(glossary_lines))
+    if context_lines:
+        prompt += ("\nEarlier lines of this meeting (context only, do not translate them):\n"
+                   + "\n".join(context_lines))
+    return prompt
+
+
 def valid_translation(src: str, out: str) -> bool:
     """번역 서버의 빈 답과 툴 호출 텍스트를 거른다."""
     out = (out or "").strip()
@@ -525,6 +588,36 @@ def live_record_text(events: list[dict], title: str) -> str:
         if translated:
             lines.append(f"    → {translated}")
         lines.append("")
+    sentences = [event for event in events if event.get("type") == "sentence"]
+    translation_events = [event for event in events
+                          if event.get("type") == "translation" and not event.get("failed")
+                          and event.get("text")]
+    lines.extend([
+        "────────",
+        i18n.t(f"문장 {len(sentences)}개, 번역 {len(translation_events)}개",
+               f"{len(sentences)} sentences, {len(translation_events)} translations"),
+    ])
+    latencies = [float(event["lat_ms"]) for event in events
+                 if event.get("type") == "translation" and event.get("lat_ms") is not None]
+    if latencies:
+        ordered = sorted(latencies)
+        middle = len(ordered) // 2
+        median = (ordered[middle] if len(ordered) % 2
+                  else (ordered[middle - 1] + ordered[middle]) / 2)
+        lines.append(i18n.t(
+            f"말이 끝난 뒤 번역이 뜨기까지: 중간 {median / 1000:.1f}초, 가장 길게 {max(ordered) / 1000:.1f}초",
+            f"From end of speech to translation: median {median / 1000:.1f}s, longest {max(ordered) / 1000:.1f}s",
+        ))
+    usage = next((event for event in reversed(events) if event.get("type") == "usage"), None)
+    if usage and int(usage.get("claude_calls") or 0) > 0:
+        engine = str(usage.get("engine") or "")
+        claude_calls = int(usage.get("claude_calls") or 0)
+        local_calls = int(usage.get("local_calls") or 0)
+        cost = float(usage.get("cost_usd") or 0)
+        lines.append(i18n.t(
+            f"번역 엔진: {engine} (Claude {claude_calls}문장, 맥 안 {local_calls}문장) · Claude 사용량 환산 ${cost:.2f}",
+            f"Engine: {engine} (Claude {claude_calls}, on-device {local_calls}) · Claude usage ≈ ${cost:.2f}",
+        ))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -532,7 +625,8 @@ class LiveSession:
     """앱에서 실시간 전사 worker 프로세스를 관리한다."""
 
     def __init__(self, job_dir: str | Path, pcm_path: str | Path, samplerate: int, cfg: dict,
-                 meeting_title: str, on_change: Callable[[], None], boost: list[str] | None = None):
+                 meeting_title: str, on_change: Callable[[], None], boost: list[str] | None = None,
+                 engine: str = "local"):
         from .config import DATA_DIR
 
         self.job_dir = Path(job_dir)
@@ -581,15 +675,20 @@ class LiveSession:
             "translate": {
                 "model": str(model) if enabled else "",
                 "server": translate.get("server") or "llama-server",
+                "engine": engine,
             },
             "out_jsonl": str(self.job_dir / "live.jsonl"),
         }
+        for key in ("claude_bin", "claude_timeout_sec", "claude_rotate_every"):
+            if key in translate:
+                self.options["translate"][key] = translate[key]
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self._stopping = False
         self._stderr = None
         self._data = {
             "state": "starting", "error": "", "url": "", "translator": "starting",
+            "engine": "",
             "paused": False,
             "share": {"on": False, "pending": False, "url": "", "qr": "", "error": ""},
             "stats": {},
@@ -650,6 +749,8 @@ class LiveSession:
                     self._data["translator"] = message.get("translator", "off")
                 elif event == "translator":
                     self._data["translator"] = message.get("state", "off")
+                    if "engine" in message:
+                        self._data["engine"] = str(message.get("engine") or "")
                     if message.get("state") == "error" and message.get("detail"):
                         self._data["error"] = message["detail"]
                 elif event == "share":

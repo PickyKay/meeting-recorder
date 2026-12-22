@@ -71,6 +71,19 @@ def set_live_enabled(on: bool) -> None:
     save(data)
 
 
+def live_engine() -> str:
+    """새 실시간 세션에서 쓸 번역 엔진."""
+    value = str(load().get("live_engine") or "local")
+    return value if value in ("local", "claude:haiku", "claude:sonnet", "claude:fable") else "local"
+
+
+def set_live_engine(value: str) -> None:
+    data = load()
+    data["live_engine"] = value if value in (
+        "local", "claude:haiku", "claude:sonnet", "claude:fable") else "local"
+    save(data)
+
+
 def language() -> str:
     """콘솔 UI 언어. 저장값이 없거나 잘못됐으면 한국어."""
     code = load().get("language", "ko")

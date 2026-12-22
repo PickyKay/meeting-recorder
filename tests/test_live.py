@@ -76,6 +76,23 @@ def test_segmenter_active_returns_float32_copy():
     assert np.any(segmenter.active()[1])
 
 
+def test_segmenter_stats_resets_and_does_not_advance_threshold_state():
+    segmenter = live.Segmenter()
+    segmenter.feed(_audio((1.0, 0.001), (1.0, 0.08)), now=2.0)
+    floor_age = segmenter._floor_age
+
+    stats = segmenter.stats()
+
+    assert stats["frames"] == 100
+    assert stats["speech_pct"] == 50
+    assert stats["p10"] == pytest.approx(0.001)
+    assert stats["p50"] == pytest.approx(0.0405)
+    assert stats["p90"] == pytest.approx(0.08)
+    assert stats["threshold"] >= 0.004
+    assert segmenter._floor_age == floor_age
+    assert segmenter.stats()["frames"] == 0
+
+
 def test_segmenter_soft_cut_splits_at_short_pause_and_can_be_disabled():
     utterance = _audio((0.3, 0.001), (4.5, 0.08), (0.3, 0.001),
                        (1.5, 0.08), (0.7, 0.001))
@@ -177,6 +194,21 @@ def test_hy_prompt_and_translation_validation():
     assert not live.valid_translation("x", "y" * 44)
 
 
+def test_claude_system_prompt_optional_sections():
+    base = live.claude_system_prompt([], [])
+    assert "You are a live interpreter for a business meeting." in base
+    assert "Output ONLY the translation" in base
+    assert "Glossary" not in base
+    assert "Earlier lines" not in base
+
+    prompt = live.claude_system_prompt(
+        ["Sample Product = 샘플 제품"], ["KO>EN: 이전 문장", "TRANSLATION: Earlier line"])
+    assert "Latin letters in every output, including Korean:\nSample Product = 샘플 제품" in prompt
+    assert "[terms: a = b; ...]" in prompt
+    assert "Earlier lines of this meeting" in prompt
+    assert prompt.endswith("KO>EN: 이전 문장\nTRANSLATION: Earlier line")
+
+
 def test_live_session_defaults_and_explicit_paths(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     models = data_dir / "models"
@@ -206,7 +238,7 @@ def test_live_session_defaults_and_explicit_paths(tmp_path, monkeypatch):
     session = live.LiveSession(tmp_path / "job", tmp_path / "missing.pcm", 48000,
                                config, "", lambda: None)
     assert session.options["terms_file"] == "/tmp/custom.csv"
-    assert session.options["translate"] == {"model": "", "server": "/tmp/server"}
+    assert session.options["translate"] == {"model": "", "server": "/tmp/server", "engine": "local"}
     assert session.options["start_byte"] == 0
 
     sent = []
@@ -317,3 +349,22 @@ def test_live_record_text_keeps_sentence_order_and_valid_translations():
     assert "[00:00:01] 안녕하세요\n    → Hello" in text
     assert "[01:01:01] 다음 안건" in text
     assert text.count("→") == 1
+    assert text.endswith("────────\n문장 2개, 번역 1개\n")
+
+
+def test_live_record_text_adds_latency_and_claude_usage():
+    live.i18n.use("en")
+    events = [
+        {"type": "sentence", "id": 1, "t0": 0, "text": "First"},
+        {"type": "translation", "id": 1, "text": "첫째", "failed": False, "lat_ms": 1200},
+        {"type": "sentence", "id": 2, "t0": 2, "text": "Second"},
+        {"type": "translation", "id": 2, "text": "둘째", "failed": False, "lat_ms": 2800},
+        {"type": "usage", "engine": "claude:fable", "claude_calls": 2,
+         "local_calls": 1, "cost_usd": 0.126},
+    ]
+
+    text = live.live_record_text(events, "Weekly meeting")
+
+    assert "2 sentences, 2 translations" in text
+    assert "From end of speech to translation: median 2.0s, longest 2.8s" in text
+    assert "Engine: claude:fable (Claude 2, on-device 1) · Claude usage ≈ $0.13" in text

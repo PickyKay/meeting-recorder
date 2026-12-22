@@ -15,6 +15,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -284,7 +285,7 @@ class JsonlWriter:
         self._lock = threading.Lock()
 
     def append(self, event: dict) -> None:
-        if not self.path or event.get("type") not in ("sentence", "translation"):
+        if not self.path or event.get("type") not in ("sentence", "translation", "usage"):
             return
         with self._lock, open(self.path, "a", encoding="utf-8") as file:
             file.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -585,6 +586,291 @@ class LlamaTranslator:
 
 
 @dataclass
+class _ClaudeProcess:
+    process: subprocess.Popen
+    messages: queue.Queue
+    temp_dir: str
+    cost_usd: float = 0.0
+
+
+class ClaudeTranslator:
+    """한 세션 동안 Claude CLI stream-json 프로세스를 유지한다."""
+
+    def __init__(self, options: dict, status: StatusWriter, stop: threading.Event,
+                 glossary_lines: list[str] | None = None):
+        engine = str(options.get("engine") or "claude:fable")
+        self.model = engine.split(":", 1)[1] if ":" in engine else "fable"
+        self.label = f"claude:{self.model}"
+        self.options = options
+        self.status = status
+        self.stop_event = stop
+        self.glossary_lines = list(glossary_lines or [])[:400]
+        self.timeout = float(options.get("claude_timeout_sec", 4.5))
+        self.rotate_every = max(1, int(options.get("claude_rotate_every", 40)))
+        self.state = "off"
+        self.detail = ""
+        self.cost_usd = 0.0
+        self.calls = 0
+        self._binary = ""
+        self._active: _ClaudeProcess | None = None
+        self._pending: _ClaudeProcess | None = None
+        self._processes: list[_ClaudeProcess] = []
+        self._context: deque[tuple[str, str]] = deque(maxlen=8)
+        self._ready = threading.Event()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._closed = False
+        atexit.register(self.close)
+
+    @staticmethod
+    def _path() -> str:
+        values = (os.environ.get("PATH") or "").split(os.pathsep)
+        for value in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")):
+            if value not in values:
+                values.append(value)
+        return os.pathsep.join(value for value in values if value)
+
+    def start(self) -> str:
+        override = str(self.options.get("claude_bin") or "")
+        self._binary = override or (shutil.which("claude", path=self._path()) or "")
+        if not self._binary:
+            self.state = "off"
+            self.detail = i18n.t("claude 명령을 찾지 못함", "claude command not found")
+            self._done.set()
+            self.status.send("translator", state="off", detail=self.detail)
+            return "off"
+        self.state = "starting"
+        threading.Thread(target=self._launch_initial, name="live-claude", daemon=True).start()
+        return "starting"
+
+    def _context_lines(self) -> list[str]:
+        return [line for source, translation in self._context
+                for line in (source, f"TRANSLATION: {translation}")]
+
+    def _spawn(self, context_lines: list[str]) -> _ClaudeProcess:
+        from .live import claude_system_prompt
+
+        temp_dir = tempfile.mkdtemp(prefix="meetrec-claude-")
+        env = dict(os.environ)
+        env["PATH"] = self._path()
+        for key in ("PYTHONHOME", "PYTHONPATH"):  # 앱 안 파이썬용 값이 CLI 쪽으로 새지 않게
+            env.pop(key, None)
+        command = [
+            self._binary, "-p", "--model", self.model,
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+            "--disable-slash-commands", "--no-session-persistence",
+            "--system-prompt", claude_system_prompt(self.glossary_lines, context_lines),
+        ]
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", bufsize=1, cwd=temp_dir, env=env,
+            )
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        holder = _ClaudeProcess(process, queue.Queue(), temp_dir)
+        with self._lock:
+            if self._closed:
+                process.terminate()
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise RuntimeError("closed")
+            self._processes.append(holder)
+        threading.Thread(target=self._read, args=(holder,), name="live-claude-read",
+                         daemon=True).start()
+        if process.poll() is not None:
+            self._retire(holder)
+            raise RuntimeError(i18n.t("claude 명령이 종료됨", "claude command stopped"))
+        return holder
+
+    @staticmethod
+    def _read(holder: _ClaudeProcess) -> None:
+        stream = holder.process.stdout
+        if stream:
+            for line in stream:
+                try:
+                    value = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(value, dict):
+                    holder.messages.put(value)
+        holder.messages.put(_CLOSE)
+
+    def _launch_initial(self) -> None:
+        try:
+            holder = self._spawn([])
+            with self._lock:
+                if self._closed:
+                    return
+                self._active = holder
+                self.state = "ready"
+                self._ready.set()
+            self.status.send("translator", state="ready")
+        except Exception as exc:
+            with self._lock:
+                if not self._closed:
+                    self.state = "error"
+                    self.detail = str(exc)
+            if not self._closed:
+                self.status.send("translator", state="error", detail=self.detail)
+        finally:
+            self._done.set()
+
+    def wait_available(self) -> bool:
+        while not self.stop_event.is_set() and not self._ready.wait(0.2):
+            if self._done.is_set() and self.state in ("off", "error"):
+                return False
+        return self._ready.is_set()
+
+    def _retire(self, holder: _ClaudeProcess | None) -> None:
+        if not holder:
+            return
+        process = holder.process
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        with self._lock:
+            if holder in self._processes:
+                self._processes.remove(holder)
+        shutil.rmtree(holder.temp_dir, ignore_errors=True)
+
+    def _activate_pending(self) -> None:
+        with self._lock:
+            pending = self._pending
+            if not pending:
+                return
+            dead = pending.process.poll() is not None
+            if dead:
+                self._pending = None
+                previous = None
+            else:
+                previous = self._active
+                self._active = pending
+                self._pending = None
+        if dead:
+            self._retire(pending)
+            return
+        self._retire(previous)
+
+    def _restart(self) -> None:
+        context_lines = self._context_lines()
+        with self._lock:
+            active = self._active
+            pending = self._pending
+            self._active = None
+            self._pending = None
+            self.state = "starting"
+            self._ready.clear()
+            self._done.clear()
+
+        def launch() -> None:
+            try:
+                self._retire(active)
+                self._retire(pending)
+                holder = self._spawn(context_lines)
+                with self._lock:
+                    if self._closed:
+                        return
+                    self._active = holder
+                    self.state = "ready"
+                    self._ready.set()
+            except Exception as exc:
+                with self._lock:
+                    if not self._closed:
+                        self.state = "error"
+                        self.detail = str(exc)
+            finally:
+                self._done.set()
+
+        threading.Thread(target=launch, name="live-claude-restart", daemon=True).start()
+
+    def _fail(self, message: str) -> None:
+        self._restart()
+        raise RuntimeError(message)
+
+    def __call__(self, text: str, target: str, refs: list[tuple[str, str]]) -> str:
+        if not self.wait_available():
+            raise RuntimeError(self.detail or i18n.t("Claude 번역을 사용할 수 없음",
+                                                    "Claude translation unavailable"))
+        self._activate_pending()
+        with self._lock:
+            holder = self._active
+        if not holder or holder.process.poll() is not None or not holder.process.stdin:
+            self._fail(i18n.t("claude 명령이 종료됨", "claude command stopped"))
+        source = ("KO>EN: " if target == "en" else "EN>KO: ") + text
+        content = source
+        if refs:  # 이 문장에 나온 용어는 용어 표가 정한 표기 그대로 (맥 안 번역과 같은 참고표)
+            content += "\n[terms: " + "; ".join(f"{a} = {b}" for a, b in refs[:12]) + "]"
+        message = {"type": "user", "message": {"role": "user", "content": content}}
+        try:
+            holder.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+            holder.process.stdin.flush()
+            self.calls += 1
+        except (BrokenPipeError, OSError):
+            self._fail(i18n.t("claude 명령에 쓰지 못함", "Could not write to claude command"))
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._fail(i18n.t("Claude 번역 시간 초과", "Claude translation timed out"))
+            try:
+                result = holder.messages.get(timeout=remaining)
+            except queue.Empty:
+                self._fail(i18n.t("Claude 번역 시간 초과", "Claude translation timed out"))
+            if result is _CLOSE:
+                self._fail(i18n.t("claude 명령이 종료됨", "claude command stopped"))
+            if result.get("type") != "result":
+                continue
+            try:
+                cumulative = float(result.get("total_cost_usd") or 0)
+            except (TypeError, ValueError):
+                cumulative = holder.cost_usd
+            self.cost_usd += max(0.0, cumulative - holder.cost_usd)
+            holder.cost_usd = max(holder.cost_usd, cumulative)
+            if result.get("is_error"):
+                self._fail(i18n.t("Claude 번역 오류", "Claude translation error"))
+            answer = " ".join(part.strip() for part in str(result.get("result") or "").splitlines()).strip()
+            if len(answer) >= 2 and answer[0] == answer[-1] and answer[0] in ("'", '"'):
+                answer = answer[1:-1].strip()
+            if not answer:
+                self._fail(i18n.t("Claude 번역이 비어 있음", "Claude translation was empty"))
+            from .live import valid_translation
+
+            if valid_translation(text, answer):
+                self._context.append((source, answer))
+            if self.calls % self.rotate_every == 0:
+                try:
+                    replacement = self._spawn(self._context_lines())
+                    with self._lock:
+                        old_pending = self._pending
+                        self._pending = replacement
+                    self._retire(old_pending)
+                except Exception:
+                    log.exception("Claude 번역 프로세스 교체 실패")
+            return answer
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            holders = list(self._processes)
+            self._active = None
+            self._pending = None
+            self._ready.clear()
+        for holder in holders:
+            self._retire(holder)
+
+
+@dataclass
 class TranslationTask:
     sentence: dict
     end_wall: float
@@ -630,13 +916,37 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     status_lock = threading.Lock()
     engine = WhisperEngine(opts) if transcribe_chunk is None else None
     transcribe_chunk = transcribe_chunk or engine
-    llama = None
-    translator_state = "ready" if translate_text else "off"
+    translate_options = opts.get("translate") or {}
+    configured_engine = str(translate_options.get("engine") or "local")
+    if configured_engine not in ("local", "claude:haiku", "claude:sonnet", "claude:fable"):
+        configured_engine = "local"
+    llama: LlamaTranslator | None = None
+    claude: ClaudeTranslator | None = None
+    local_calls = 0
+    injected_translate = translate_text is not None
+    translator_state = "ready" if injected_translate else "off"
     if translate_text is None:
-        llama = LlamaTranslator(opts.get("translate") or {}, status, stop_event)
-        translator_state = llama.start()
-        if translator_state != "off":
-            translate_text = llama
+        if configured_engine.startswith("claude:"):
+            glossary_lines = []
+            term_path = opts.get("terms_file")
+            for row in terms.load(term_path)[:400] if term_path else []:
+                en, ko = str(row.get("en") or ""), str(row.get("ko") or "")
+                if en and (row.get("no_translate") or row.get("guess") or not ko):
+                    # 용어 표가 '영어 그대로'라고 한 말: 한국어 번역에서도 로마자로 둔다
+                    glossary_lines.append(f"{en} [keep]" + (f" (Korean speakers say: {ko})" if ko and ko != en else ""))
+                else:
+                    glossary_lines.append(f"{en} = {ko}" if en and ko and en != ko else en or ko)
+            claude = ClaudeTranslator(translate_options, status, stop_event, glossary_lines)
+            translator_state = claude.start()
+            translate_text = claude
+            if translator_state == "off":
+                llama = LlamaTranslator(translate_options, status, stop_event)
+                translator_state = llama.start()
+                translate_text = llama if translator_state != "off" else None
+        else:
+            llama = LlamaTranslator(translate_options, status, stop_event)
+            translator_state = llama.start()
+            translate_text = llama if translator_state != "off" else None
 
     def publish(event: dict) -> None:
         hub.publish(event)
@@ -776,31 +1086,80 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
         translations.put(_CLOSE)
 
     def translator() -> None:
-        available = not llama or llama.wait_available()
+        nonlocal llama, local_calls
+        last_translation_engine = ""
         term_path = opts.get("terms_file")
+
+        def local_available() -> bool:
+            nonlocal llama
+            if llama is None:
+                llama = LlamaTranslator(translate_options, status, stop_event)
+                if llama.start() == "off":
+                    return False
+            return llama.wait_available()
+
+        claude_available = bool(claude and claude.state != "off" and claude.wait_available())
+        # Claude가 한 번 늦으면 그 문장만 맥 안 번역으로. 잇달아 실패하면(인터넷 끊김 등) 잠시 동안은
+        # 문장마다 기다리지 않고 바로 맥 안 번역을 쓴다.
+        claude_retry_at = 0.0
+        claude_failures = 0
+        local_ready = False
+        if not claude:
+            local_ready = injected_translate or bool(llama and llama.wait_available())
         while True:
             task = translations.get()
             if task is _CLOSE:
                 return
             sentence = task.sentence
             target = "en" if sentence["lang"] == "ko" else "ko"
-            rows = terms.load(term_path) if term_path and available else []
-            refs = terms.glossary(sentence["text"], rows, sentence["lang"]) if available else []
+            rows = terms.load(term_path) if term_path else []
+            refs = terms.glossary(sentence["text"], rows, sentence["lang"])
             output = ""
             failed = True
+            used_engine = configured_engine
             translate_started_wall = time.time()
             translate_started = time.perf_counter()
-            for _ in range(2 if available else 0):
+            if claude and claude_available and time.monotonic() >= claude_retry_at:
                 try:
-                    output = translate_text(sentence["text"], target, refs).strip()
+                    output = claude(sentence["text"], target, refs).strip()
                     if valid_translation(sentence["text"], output):
                         failed = False
-                        break
-                except Exception:
-                    log.exception("실시간 번역 실패")
+                        claude_failures = 0
+                except Exception as exc:
+                    log.warning("Claude 번역 실패: %s", exc)
+                if failed:
+                    claude_failures += 1
+                    if claude_failures >= 2:
+                        claude_retry_at = time.monotonic() + float(translate_options.get("claude_retry_sec", 30))
+                    local_ready = local_available()
+                    if local_ready:
+                        used_engine = "local"
+                        try:
+                            local_calls += 1
+                            output = llama(sentence["text"], target, refs).strip()
+                            failed = not valid_translation(sentence["text"], output)
+                        except Exception:
+                            log.exception("실시간 번역 실패")
+            else:
+                used_engine = "local"
+                if claude:
+                    local_ready = local_available()
+                for _ in range(2 if local_ready else 0):
+                    try:
+                        local_calls += 1
+                        output = translate_text(sentence["text"], target, refs).strip() if not claude else (
+                            llama(sentence["text"], target, refs).strip())
+                        if valid_translation(sentence["text"], output):
+                            failed = False
+                            break
+                    except Exception:
+                        log.exception("실시간 번역 실패")
             translate_ms = (time.perf_counter() - translate_started) * 1000
-            log.info("live translate translate_ms=%d refs=%d valid=%s failed=%s",
-                     round(translate_ms), len(refs), not failed, failed)
+            if used_engine != last_translation_engine:
+                status.send("translator", state="ready", engine=used_engine)
+                last_translation_engine = used_engine
+            log.info("live translate translate_ms=%d refs=%d valid=%s failed=%s engine=%s",
+                     round(translate_ms), len(refs), not failed, failed, used_engine)
             event_wall = time.time()
             latency = max(0, int((event_wall - task.end_wall) * 1000))
             latencies.append(latency)
@@ -810,7 +1169,8 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
             stages["tr"] = max(0, round(translate_ms))
             publish({"type": "translation", "id": sentence["id"], "lang": target,
                      "text": output if not failed else "", "failed": failed,
-                     "at": event_wall, "lat_ms": latency, "stages": stages})
+                     "at": event_wall, "lat_ms": latency, "stages": stages,
+                     "engine": used_engine})
 
     def controls() -> None:
         for line in stdin:
@@ -844,6 +1204,7 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     file = None
     seen_file = False
     last_stats = time.monotonic()
+    last_vad_stats = last_stats
 
     def read_available() -> bool:
         if file is None:
@@ -885,6 +1246,9 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
         if engine:
             engine.warm()
         ready_translator = translator_state
+        if claude:
+            ready_translator = claude.state if claude.state in ("ready", "off") else (
+                "off" if claude.state == "error" else "starting")
         if llama:
             ready_translator = llama.state if llama.state in ("ready", "off") else (
                 "off" if llama.state == "error" else "starting")
@@ -920,6 +1284,12 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
                 median = ordered[len(ordered) // 2] if ordered else 0
                 status.send("stats", sentences=count, backlog_sec=round(backlog, 2), lat_ms_median=median)
                 last_stats = time.monotonic()
+            if time.monotonic() - last_vad_stats >= 60:
+                vad = segmenter.stats()
+                log.info("live vad frames=%d speech_pct=%d p10=%.4f p50=%.4f p90=%.4f threshold=%.4f",
+                         vad["frames"], vad["speech_pct"], vad["p10"], vad["p50"], vad["p90"],
+                         vad["threshold"])
+                last_vad_stats = time.monotonic()
 
         if file is not None:
             while True:
@@ -948,8 +1318,16 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
         stop_event.set()
         if file is not None:
             file.close()
+        if claude:
+            claude.close()
         if llama:
             llama.close()
+        jsonl.append({
+            "type": "usage", "engine": configured_engine,
+            "claude_calls": claude.calls if claude else 0,
+            "local_calls": local_calls,
+            "cost_usd": claude.cost_usd if claude else 0.0,
+        })
         server.close()
 
 

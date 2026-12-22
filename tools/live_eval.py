@@ -355,7 +355,7 @@ def evaluate(args) -> int:
         "soft_cut_sec": args.soft_cut_sec, "soft_pause_sec": args.soft_pause_sec,
         "interim_sec": args.interim_sec, "context_margin_sec": args.context_margin_sec,
         "translate": {"model": str(args.model_gguf) if args.model_gguf else "",
-                      "server": "llama-server"},
+                      "server": "llama-server", "engine": args.engine},
         "out_jsonl": str(output_dir / "events.jsonl"),
     }
     options_path = output_dir / "worker-options.json"
@@ -441,6 +441,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--terms", type=Path)
     parser.add_argument("--model-gguf", type=Path)
+    parser.add_argument("--engine", default="local",
+                        help="local | claude:haiku | claude:sonnet | claude:fable (text only is sent)")
     parser.add_argument("--whisper", default="mlx-community/whisper-large-v3-turbo")
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--silence-sec", type=float, default=0.6)

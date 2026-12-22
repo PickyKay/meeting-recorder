@@ -14,8 +14,10 @@ import urllib.error
 import urllib.request
 
 import numpy as np
+import pytest
 
-from meetrec.live_worker import EventHub, LiveHTTPServer, StatusWriter, WhisperEngine, run
+from meetrec import live_worker
+from meetrec.live_worker import ClaudeTranslator, EventHub, LiveHTTPServer, StatusWriter, WhisperEngine, run
 
 
 def _get(host: str, port: int, path: str, method: str = "GET"):
@@ -36,6 +38,237 @@ def _wait_until(predicate, timeout: float = 3.0):
             return value
         time.sleep(0.02)
     raise AssertionError("조건을 기다리다 시간 초과")
+
+
+def _fake_claude(tmp_path):
+    script = tmp_path / "fake-claude"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys, time\n"
+        "dump = os.environ.get('FAKE_CLAUDE_DUMP')\n"
+        "if dump:\n"
+        "    with open(dump, 'a', encoding='utf-8') as file:\n"
+        "        file.write(json.dumps(sys.argv[1:], ensure_ascii=False) + '\\n')\n"
+        "cost = 0.0\n"
+        "for line in sys.stdin:\n"
+        "    message = json.loads(line)['message']['content']\n"
+        "    mode = os.environ.get('FAKE_CLAUDE_MODE', 'answer')\n"
+        "    marker = os.environ.get('FAKE_CLAUDE_MARKER')\n"
+        "    if mode == 'hang_once' and marker and not pathlib.Path(marker).exists():\n"
+        "        pathlib.Path(marker).touch()\n"
+        "        time.sleep(60)\n"
+        "    if mode == 'exit':\n"
+        "        sys.exit(3)\n"
+        "    cost += 0.25\n"
+        "    text = message.split(': ', 1)[-1]\n"
+        "    answer = '\"first' + chr(10) + 'second\"' if mode == 'clean' else 'tr:' + text\n"
+        "    result = {'type': 'result', 'result': answer, 'is_error': mode == 'error', "
+        "'total_cost_usd': cost}\n"
+        "    print(json.dumps(result, ensure_ascii=False), flush=True)\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _claude_translator(tmp_path, monkeypatch, **options):
+    script = _fake_claude(tmp_path)
+    status = StatusWriter(io.StringIO())
+    translator = ClaudeTranslator(
+        {"engine": "claude:fable", "claude_bin": str(script),
+         "claude_timeout_sec": 1.5, **options}, status, threading.Event(),
+        ["Sample Product = 샘플 제품"],
+    )
+    assert translator.start() == "starting"
+    assert translator.wait_available()
+    return translator
+
+
+def test_claude_translator_normal_cleaning_and_cost(tmp_path, monkeypatch):
+    translator = _claude_translator(tmp_path, monkeypatch)
+    try:
+        assert translator("첫 문장", "en", []) == "tr:첫 문장"
+        assert translator.calls == 1
+        assert translator.cost_usd == pytest.approx(0.25)
+        # 이 문장에 나온 용어는 표기를 같이 보낸다 (가짜 CLI는 받은 글을 그대로 돌려준다)
+        assert translator("샘플 문장", "en", [("샘플", "Sample")]) == "tr:샘플 문장 [terms: 샘플 = Sample]"
+        assert translator.label == "claude:fable"
+    finally:
+        translator.close()
+
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "clean")
+    translator = _claude_translator(tmp_path, monkeypatch)
+    try:
+        assert translator("clean", "en", []) == "first second"
+    finally:
+        translator.close()
+
+
+def test_claude_translator_timeout_restarts_for_next_call(tmp_path, monkeypatch):
+    marker = tmp_path / "hung"
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "hang_once")
+    monkeypatch.setenv("FAKE_CLAUDE_MARKER", str(marker))
+    translator = _claude_translator(tmp_path, monkeypatch, claude_timeout_sec=0.3)
+    try:
+        with pytest.raises(RuntimeError, match="시간 초과|timed out"):
+            translator("느린 문장", "en", [])
+        assert translator("다음 문장", "en", []) == "tr:다음 문장"
+        assert translator.calls == 2
+    finally:
+        translator.close()
+
+
+@pytest.mark.parametrize("mode", ["error", "exit"])
+def test_claude_translator_protocol_failures_restart(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
+    translator = _claude_translator(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(RuntimeError):
+            translator("문장", "en", [])
+    finally:
+        translator.close()
+
+
+def test_claude_translator_rotation_passes_context(tmp_path, monkeypatch):
+    dump = tmp_path / "argv.jsonl"
+    monkeypatch.setenv("FAKE_CLAUDE_DUMP", str(dump))
+    translator = _claude_translator(tmp_path, monkeypatch, claude_rotate_every=1)
+    try:
+        assert translator("첫 문장", "en", []) == "tr:첫 문장"
+        assert translator("두 번째", "en", []) == "tr:두 번째"
+        assert translator.cost_usd == pytest.approx(0.5)
+    finally:
+        translator.close()
+    commands = [json.loads(line) for line in dump.read_text(encoding="utf-8").splitlines()]
+    prompts = [command[command.index("--system-prompt") + 1] for command in commands]
+    assert len(prompts) >= 2
+    assert "Sample Product = 샘플 제품" in prompts[0]
+    assert "KO>EN: 첫 문장" in prompts[1]
+    assert "TRANSLATION: tr:첫 문장" in prompts[1]
+
+
+def test_claude_translator_missing_command_is_off(monkeypatch):
+    monkeypatch.setattr(live_worker.shutil, "which", lambda *_args, **_kwargs: None)
+    output = io.StringIO()
+    translator = ClaudeTranslator(
+        {"engine": "claude:haiku"}, StatusWriter(output), threading.Event())
+
+    assert translator.start() == "off"
+    assert translator.state == "off"
+    assert "claude command not found" in translator.detail or "claude 명령을 찾지 못함" in translator.detail
+
+
+def _run_one_claude_sentence(tmp_path, monkeypatch, claude_start="starting", utterances=1, retry_sec=30):
+    calls = {"claude": 0, "local": 0}
+
+    class FakeClaude:
+        state = "ready"
+        detail = ""
+        cost_usd = 0.5
+        label = "claude:fable"
+
+        def __init__(self, *_args):
+            self.calls = 0
+
+        def start(self):
+            if claude_start == "off":
+                self.state = "off"
+            return claude_start
+
+        def wait_available(self):
+            return self.state != "off"
+
+        def __call__(self, *_args):
+            self.calls += 1
+            calls["claude"] += 1
+            raise RuntimeError("fake failure")
+
+        def close(self):
+            pass
+
+    class FakeLocal:
+        state = "ready"
+        detail = ""
+
+        def __init__(self, *_args):
+            pass
+
+        def start(self):
+            return "starting"
+
+        def wait_available(self):
+            return True
+
+        def __call__(self, *_args):
+            calls["local"] += 1
+            return "local translation"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_worker, "ClaudeTranslator", FakeClaude)
+    monkeypatch.setattr(live_worker, "LlamaTranslator", FakeLocal)
+    pcm = tmp_path / "fallback.pcm"
+    pcm.write_bytes(np.concatenate([
+        np.full(16000, 5000, dtype=np.int16), np.zeros(12800, dtype=np.int16),
+    ] * utterances).tobytes())
+    output = tmp_path / "fallback.jsonl"
+    read_control, write_control = os.pipe()
+    control_reader = os.fdopen(read_control, "r", encoding="utf-8", buffering=1)
+    control_writer = os.fdopen(write_control, "w", encoding="utf-8", buffering=1)
+    result = []
+    options = {
+        "pcm": str(pcm), "samplerate": 16000, "start_byte": 0,
+        "token": "fallback", "port": 0, "languages": ["ko"],
+        "silence_sec": 0.6, "max_chunk_sec": 9.0, "interim_sec": 10,
+        "out_jsonl": str(output),
+        "translate": {"engine": "claude:fable", "model": "fake.gguf", "claude_retry_sec": retry_sec},
+    }
+    thread = threading.Thread(target=lambda: result.append(run(
+        options, transcribe_chunk=lambda *_args: ("ko", "번역할 문장"),
+        stdin=control_reader, stdout=io.StringIO(), page=b"page")))
+    thread.start()
+    _wait_until(lambda: output.exists() and sum(
+        json.loads(line).get("type") == "translation"
+        for line in output.read_text(encoding="utf-8").splitlines()) >= utterances, timeout=8)
+    control_writer.write('{"cmd":"stop"}\n')
+    control_writer.flush()
+    thread.join(5)
+    control_writer.close()
+    control_reader.close()
+    assert result == [0]
+    return calls, [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+
+
+def test_run_falls_back_to_local_for_failed_claude_sentence(tmp_path, monkeypatch):
+    calls, rows = _run_one_claude_sentence(tmp_path, monkeypatch)
+
+    translation = next(row for row in rows if row["type"] == "translation")
+    usage = next(row for row in rows if row["type"] == "usage")
+    assert calls == {"claude": 1, "local": 1}
+    assert translation["text"] == "local translation"
+    assert translation["engine"] == "local"
+    assert usage["engine"] == "claude:fable"
+    assert usage["claude_calls"] == 1 and usage["local_calls"] == 1
+
+
+def test_run_skips_claude_for_a_while_after_a_failure(tmp_path, monkeypatch):
+    # 한 번 실패하면 다음 문장에서 다시 해 보고, 잇달아 두 번 실패하면 한동안 바로 맥 안 번역을 쓴다.
+    calls, rows = _run_one_claude_sentence(tmp_path, monkeypatch, utterances=3)
+    assert calls == {"claude": 2, "local": 3}
+    assert [row["engine"] for row in rows if row["type"] == "translation"] == ["local"] * 3
+
+    (tmp_path / "again").mkdir()
+    calls, _rows = _run_one_claude_sentence(tmp_path / "again", monkeypatch, utterances=3, retry_sec=0)
+    assert calls == {"claude": 3, "local": 3}
+
+
+def test_run_uses_local_when_claude_command_is_missing(tmp_path, monkeypatch):
+    calls, rows = _run_one_claude_sentence(tmp_path, monkeypatch, claude_start="off")
+
+    translation = next(row for row in rows if row["type"] == "translation")
+    assert calls == {"claude": 0, "local": 1}
+    assert translation["engine"] == "local"
 
 
 def test_http_page_security_and_methods():
@@ -396,11 +629,14 @@ def test_worker_growing_pcm_to_sse_and_clean_stop(tmp_path, caplog):
     assert all(transcribe_calls[index] is True
                for index in range(transcribe_calls.index(False)))
     rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
-    assert [row["type"] for row in rows] == ["sentence", "translation"]
+    assert [row["type"] for row in rows] == ["sentence", "translation", "usage"]
     assert rows[1]["text"] == "Hello."
     assert rows[0]["lat_ms"] >= 0
     assert set(rows[1]["stages"]) == {"close", "queue", "asr", "hold", "tr_queue", "tr"}
     assert all(value >= 0 for value in rows[1]["stages"].values())
+    assert rows[1]["engine"] == "local"
+    assert rows[2] == {"type": "usage", "engine": "local", "claude_calls": 0,
+                       "local_calls": 1, "cost_usd": 0.0}
     assert any("live translate" in record.message and "refs=0" in record.message
                for record in caplog.records)
 

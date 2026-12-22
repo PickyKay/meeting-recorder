@@ -22,6 +22,12 @@ def test_live_preference_round_trip(tmp_path, monkeypatch):
     prefs.set_live_enabled(False)
     assert prefs.live_enabled() is False
 
+    assert prefs.live_engine() == "local"
+    prefs.set_live_engine("claude:fable")
+    assert prefs.live_engine() == "claude:fable"
+    prefs.set_live_engine("unknown")
+    assert prefs.live_engine() == "local"
+
 
 def test_live_config_defaults_and_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
@@ -35,7 +41,10 @@ def test_live_config_defaults_and_paths(tmp_path, monkeypatch):
 
     assert cfg["live"] == {
         "terms_file": str(tmp_path / "terms.csv"),
-        "translate": {"enabled": True, "server": "llama-server", "model": str(first)},
+        "translate": {
+            "enabled": True, "server": "llama-server", "model": str(first),
+            "claude_timeout_sec": 4.5, "claude_rotate_every": 40,
+        },
         "silence_sec": 0.5,
         "max_chunk_sec": 9.0,
         "interim_sec": 1.2,
@@ -80,5 +89,6 @@ def test_meetrec_data_dir_environment(tmp_path):
 def test_console_contains_live_controls():
     html = (Path(__file__).resolve().parent.parent / "meetrec" / "console.html").read_text(encoding="utf-8")
 
-    for value in ("set_live", "set_share", "open_live", "copy_share", "liveQr"):
+    for value in ("set_live", "set_live_engine", "set_share", "open_live", "copy_share",
+                  "liveQr", "claude:fable", "liveEngineNote"):
         assert value in html
