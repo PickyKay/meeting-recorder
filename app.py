@@ -23,7 +23,7 @@ from AppKit import NSApplication, NSMenu, NSMenuItem, NSPasteboard, NSPasteboard
 from Foundation import NSObject
 from PyObjCTools import AppHelper
 
-from meetrec import appicon, audiodev, callmode, devices, dialogs, i18n, jobs, labels, maccal, output, output_switch, prefs
+from meetrec import appicon, audiodev, callmode, claudecli, devices, dialogs, i18n, jobs, labels, maccal, output, output_switch, prefs
 from meetrec.display import meter as _meter, short_when as _short_when
 from meetrec.config import (
     CONFIG_PATH,
@@ -60,11 +60,7 @@ _ACTIONS: dict = {}  # Dock 메뉴·앱 메뉴 항목 → 콜백
 @functools.lru_cache(maxsize=1)
 def _claude_available() -> bool:
     """Finder에서 실행한 앱의 짧은 PATH도 보완해 Claude Code 설치를 확인한다."""
-    paths = (os.environ.get("PATH") or "").split(os.pathsep)
-    for path in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")):
-        if path not in paths:
-            paths.append(path)
-    return bool(shutil.which("claude", path=os.pathsep.join(path for path in paths if path)))
+    return bool(claudecli.find())
 
 
 class MeetRecAppDelegate(_rumps_impl.NSApp):
@@ -1113,6 +1109,7 @@ class MeetingRecorderApp(rumps.App):
             "model": {"state": self.model.state, "percent": self.model.percent if self.model.state == "downloading" else 100,
                       "error": self.model.error},
             "capture_permission": self._capture_permission() if self._capture_mode() == "tap" else "granted",
+            "summary": {"engine": prefs.summary_engine(), "claude_available": _claude_available()},
             "live": {
                 "enabled": prefs.live_enabled(),
                 "engine": prefs.live_engine(),
@@ -1247,6 +1244,8 @@ class MeetingRecorderApp(rumps.App):
                 self._stop_live_session()
         elif action == "set_live_engine":
             prefs.set_live_engine(str(msg.get("value") or ""))
+        elif action == "set_summary_engine":
+            prefs.set_summary_engine(str(msg.get("value") or ""))
         elif action == "set_share":
             if self.live:
                 self.live.set_share(bool(msg.get("on")))

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from meetrec import jobs, mailer, prefs
+from meetrec import jobs, mailer, prefs, proc
 from meetrec.config import load_config
 
 
@@ -150,6 +150,119 @@ def _transcribed_job(tmp_path) -> jobs.Job:
     job.data["recording"].update(started_at="2026-11-17T14:02:00+09:00", ended_at="2026-11-17T14:12:00+09:00", duration_sec=600)
     job.set_status("transcribed")
     return job
+
+
+def _summary_job(tmp_path, text: str = "회의에서 다음 출시 일정과 담당 작업을 확인했습니다. " * 8) -> jobs.Job:
+    jobs.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    job = jobs.Job.create()
+    job.file(jobs.SEGMENTS).write_text(
+        json.dumps([{"start": 1.0, "end": 3.0, "text": text}], ensure_ascii=False), encoding="utf-8"
+    )
+    job.data["meeting"] = {"source": "manual", "title": "샘플 주간 회의", "attendees": []}
+    job.data["recording"].update(
+        started_at="2026-11-17T14:02:00+09:00", ended_at="2026-11-17T14:12:00+09:00", duration_sec=600,
+    )
+    job.set_status("transcribed")
+    return job
+
+
+def _summary_result():
+    return {
+        "ko": {"decisions": ["금요일 출시를 결정함"], "actions": ["담당자: 문서 정리"], "points": ["일정 검토"]},
+        "en": {"decisions": ["Friday launch was decided"], "actions": ["Owner: organize docs"],
+               "points": ["Schedule review"]},
+        "engine": "claude:sonnet", "cost_usd": 0.02, "sec": 0.5,
+    }
+
+
+def test_summary_is_written_before_transcript_and_mail(env, monkeypatch):
+    fake, cfg, tmp = env
+    cfg["audio"]["keep"] = False
+    cfg["transcript_archive"] = False
+    cfg["mail"]["max_attachment_mb"] = 18
+    prefs.set_summary_engine("claude:sonnet")
+    calls = []
+
+    def summarize(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _summary_result()
+
+    monkeypatch.setattr(jobs.summary, "summarize", summarize)
+    job = _summary_job(tmp)
+    worker = jobs.Worker(on_change=lambda: None)
+    worker._deliver(job, cfg)
+
+    assert len(calls) == 1 and job.data["summary"]["engine"] == "claude:sonnet"
+    transcript = job.file(jobs.TRANSCRIPT).read_text(encoding="utf-8")
+    assert transcript.index("미팅명:") < transcript.index("요약\n") < transcript.index("─" * 40)
+    assert transcript.index("─" * 40) < transcript.index("[00:00:01]")
+    (message,) = fake.store.values()
+    assert message["body"].index("미팅명:") < message["body"].index("요약")
+    assert message["body"].index("요약") < message["body"].index("──────────── 전사문")
+
+
+def test_summary_off_keeps_transcript_format_byte_identical(env, monkeypatch):
+    _fake, _cfg, tmp = env
+    prefs.set_summary_engine("off")
+    monkeypatch.setattr(jobs.summary, "summarize", lambda *_args, **_kwargs: pytest.fail("요약을 호출하면 안 됨"))
+    job = _summary_job(tmp)
+    worker = jobs.Worker(on_change=lambda: None)
+
+    worker._summarize(job, _cfg)
+    transcript_text = worker._write_transcript(job)
+    header = mailer.meeting_info_text(job.data, [])
+
+    assert job.file(jobs.TRANSCRIPT).read_text(encoding="utf-8") == (
+        f"{header}\n\n{'─' * 40}\n\n{transcript_text}\n"
+    )
+    assert "summary" not in job.data
+
+
+def test_short_transcript_skips_summary(env, monkeypatch):
+    _fake, cfg, tmp = env
+    prefs.set_summary_engine("claude:haiku")
+    monkeypatch.setattr(jobs.summary, "summarize", lambda *_args, **_kwargs: pytest.fail("요약을 호출하면 안 됨"))
+    job = _summary_job(tmp, "짧은 회의")
+
+    jobs.Worker(on_change=lambda: None)._summarize(job, cfg)
+
+    assert job.data["summary"] == {"skipped": "short"}
+
+
+def test_summary_failure_twice_does_not_block_delivery(env, monkeypatch):
+    fake, cfg, tmp = env
+    cfg["audio"]["keep"] = False
+    cfg["transcript_archive"] = False
+    cfg["mail"]["max_attachment_mb"] = 18
+    prefs.set_summary_engine("claude:fable")
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("fake summary failure")
+
+    monkeypatch.setattr(jobs.summary, "summarize", fail)
+    job = _summary_job(tmp)
+    worker = jobs.Worker(on_change=lambda: None)
+    worker._summarize(job, cfg)
+    worker._deliver(job, cfg)
+
+    assert job.data["summary_attempts"] == 2
+    assert job.data["summary"] == {"error": "fake summary failure"}
+    assert job.status == "sent" and fake.send_calls == 1
+
+
+def test_summary_cancelled_propagates(env, monkeypatch):
+    _fake, cfg, tmp = env
+    prefs.set_summary_engine("claude:sonnet")
+
+    def cancel(*_args, **_kwargs):
+        raise proc.Cancelled("paused")
+
+    monkeypatch.setattr(jobs.summary, "summarize", cancel)
+    job = _summary_job(tmp)
+
+    with pytest.raises(proc.Cancelled):
+        jobs.Worker(on_change=lambda: None)._summarize(job, cfg)
+    assert "summary_attempts" not in job.data and "summary" not in job.data
 
 
 def test_send_split_label_verify_cleanup(env):

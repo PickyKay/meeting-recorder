@@ -21,13 +21,23 @@ _cancelled: set[int] = set()
 
 def run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     """subprocess.run(capture_output=True, text=True)과 같지만 cancel_all()로 멈출 수 있다."""
+    input_text = kwargs.pop("input", None)
+    timeout = kwargs.pop("timeout", None)
     kwargs.setdefault("encoding", "utf-8")
     kwargs.setdefault("errors", "replace")
+    if input_text is not None:
+        kwargs["stdin"] = subprocess.PIPE
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
     with _lock:
         _running.add(p)
+    timed_out = None
     try:
-        out, err = p.communicate()
+        try:
+            out, err = p.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            p.kill()
+            out, err = p.communicate()
+            timed_out = e
     finally:
         with _lock:
             _running.discard(p)
@@ -35,6 +45,8 @@ def run(args: list[str], **kwargs) -> subprocess.CompletedProcess:
             _cancelled.discard(p.pid)
     if was_cancelled:
         raise Cancelled("작업을 멈췄습니다")
+    if timed_out is not None:
+        raise timed_out
     return subprocess.CompletedProcess(args, p.returncode, out, err)
 
 

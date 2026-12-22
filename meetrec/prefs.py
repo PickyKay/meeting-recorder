@@ -12,7 +12,7 @@ import threading
 import uuid
 from datetime import datetime
 
-from . import labels
+from . import labels, summary
 from .config import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -81,6 +81,18 @@ def set_live_engine(value: str) -> None:
     data = load()
     data["live_engine"] = value if value in (
         "local", "claude:haiku", "claude:sonnet", "claude:fable") else "local"
+    save(data)
+
+
+def summary_engine() -> str:
+    """새 미팅의 사후 요약 엔진. 기본은 끔."""
+    value = str(load().get("summary_engine") or "off")
+    return value if value in summary.ENGINES else "off"
+
+
+def set_summary_engine(value: str) -> None:
+    data = load()
+    data["summary_engine"] = value if value in summary.ENGINES else "off"
     save(data)
 
 

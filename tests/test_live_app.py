@@ -92,3 +92,7 @@ def test_console_contains_live_controls():
     for value in ("set_live", "set_live_engine", "set_share", "open_live", "copy_share",
                   "liveQr", "claude:fable", "liveEngineNote"):
         assert value in html
+
+    for value in ("set_summary_engine", "summaryEngine", "Summary after meeting (KO/EN)",
+                  "Only the transcript text is sent to Claude"):
+        assert value in html

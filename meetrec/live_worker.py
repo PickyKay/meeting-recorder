@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, TextIO
 
-from . import i18n
+from . import claudecli, i18n
 
 log = logging.getLogger(__name__)
 _CLOSE = object()
@@ -624,15 +624,11 @@ class ClaudeTranslator:
 
     @staticmethod
     def _path() -> str:
-        values = (os.environ.get("PATH") or "").split(os.pathsep)
-        for value in ("/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin")):
-            if value not in values:
-                values.append(value)
-        return os.pathsep.join(value for value in values if value)
+        return claudecli.search_path()
 
     def start(self) -> str:
         override = str(self.options.get("claude_bin") or "")
-        self._binary = override or (shutil.which("claude", path=self._path()) or "")
+        self._binary = claudecli.find(override)
         if not self._binary:
             self.state = "off"
             self.detail = i18n.t("claude 명령을 찾지 못함", "claude command not found")
@@ -651,10 +647,7 @@ class ClaudeTranslator:
         from .live import claude_system_prompt
 
         temp_dir = tempfile.mkdtemp(prefix="meetrec-claude-")
-        env = dict(os.environ)
-        env["PATH"] = self._path()
-        for key in ("PYTHONHOME", "PYTHONPATH"):  # 앱 안 파이썬용 값이 CLI 쪽으로 새지 않게
-            env.pop(key, None)
+        env = claudecli.child_env()
         command = [
             self._binary, "-p", "--model", self.model,
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -927,15 +920,8 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     translator_state = "ready" if injected_translate else "off"
     if translate_text is None:
         if configured_engine.startswith("claude:"):
-            glossary_lines = []
             term_path = opts.get("terms_file")
-            for row in terms.load(term_path)[:400] if term_path else []:
-                en, ko = str(row.get("en") or ""), str(row.get("ko") or "")
-                if en and (row.get("no_translate") or row.get("guess") or not ko):
-                    # 용어 표가 '영어 그대로'라고 한 말: 한국어 번역에서도 로마자로 둔다
-                    glossary_lines.append(f"{en} [keep]" + (f" (Korean speakers say: {ko})" if ko and ko != en else ""))
-                else:
-                    glossary_lines.append(f"{en} = {ko}" if en and ko and en != ko else en or ko)
+            glossary_lines = claudecli.glossary_lines(terms.load(term_path) if term_path else [])
             claude = ClaudeTranslator(translate_options, status, stop_event, glossary_lines)
             translator_state = claude.start()
             translate_text = claude

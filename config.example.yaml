@@ -54,6 +54,10 @@ audio:
   bitrate: 32k
   normalize: true           # 화자별 음량 차이 보정
 
+# 회의 뒤 한·영 요약의 Claude CLI 제한 시간(초). 켜고 끄는 설정은 콘솔에 저장됩니다.
+summary:
+  timeout_sec: 240
+
 whisper:
   model: mlx-community/whisper-large-v3-turbo
   language: auto            # auto: 미팅마다 녹음 여러 구간을 들어 한국어/영어를 자동 판별 | ko | en (고정)

@@ -30,6 +30,15 @@ def test_parse_emails():
     assert prefs.parse_emails("Kim <kim@abc.co.kr>, lee@abc.co.kr; bad, kim@abc.co.kr") == ["kim@abc.co.kr", "lee@abc.co.kr"]
 
 
+def test_summary_engine_default_and_validation():
+    assert prefs.summary_engine() == "off"
+    assert load_config(prefs.PREFS_PATH.parent / "none.yaml")["summary"] == {"timeout_sec": 240}
+    prefs.set_summary_engine("claude:sonnet")
+    assert prefs.summary_engine() == "claude:sonnet"
+    prefs.set_summary_engine("unknown")
+    assert prefs.summary_engine() == "off"
+
+
 def test_console_meetings_saved_and_labeled():
     m = prefs.add_meeting("ABC뷰티 주간 리뷰", ["kim@abcbeauty.co.kr"])
     assert prefs.meetings()[0]["id"] == m["id"]

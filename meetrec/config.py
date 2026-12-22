@@ -69,6 +69,7 @@ DEFAULTS: dict = {
         "mic_gain": 1.0,
     },
     "audio": {"bitrate": "32k", "normalize": True, "keep": False},  # keep: 녹음 파일도 메일·폴더로 보낼지
+    "summary": {"timeout_sec": 240},
     "whisper": {
         "model": "mlx-community/whisper-large-v3-turbo",
         "language": "auto",  # auto: 녹음 여러 구간을 들어 한국어/영어 자동 판별 | ko | en

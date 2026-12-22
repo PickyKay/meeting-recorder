@@ -246,6 +246,13 @@
     <div class="settings">
       <div class="set-row lang-row"><span>언어 · Language</span>
         <div class="seg" id="langSeg"><button data-lang="ko">한국어</button><button data-lang="en">English</button></div></div>
+      <div class="set-row"><span data-en="Summary after meeting (KO/EN)">회의 뒤 요약 (한/영)</span>
+        <div><select class="live-engine" id="summaryEngine">
+          <option value="off" data-en="Off">끔</option>
+          <option value="claude:sonnet" data-en="Claude Sonnet · recommended">Claude Sonnet · 추천</option>
+          <option value="claude:fable" data-en="Claude Fable · most thorough">Claude Fable · 가장 꼼꼼함</option>
+          <option value="claude:haiku" data-en="Claude Haiku · lightest">Claude Haiku · 가장 가벼움</option>
+        </select><div class="hint" id="summaryEngineNote" hidden></div></div></div>
       <div class="set-row"><span data-en="Save folder">저장 폴더</span>
         <div class="row"><span id="folderPath" class="small"></span><button class="link small" data-open="output" data-en="Open">열기</button></div></div>
       <div class="set-row"><span data-en="Transcript archive">전사문 보관</span>
@@ -343,6 +350,7 @@ window.render = function (state) {
   if (state.select_key) { selected = state.select_key; delete state.select_key; }
   const rec = state.recording;
   const live = state.live || { enabled: false, state: "off" };
+  const summary = state.summary || { engine: "off", claude_available: false };
 
   // 상단 상태
   $("hero").className = "card hero" + (rec ? " recording" + (rec.paused ? " paused" : "") : state.processing ? " processing" : "");
@@ -412,6 +420,16 @@ window.render = function (state) {
   $("liveEngineNote").hidden = !selectedEngine.startsWith("claude:");
   $("liveEngineNote").textContent = live.claude_available
     ? T("받아쓴 글자만 Claude로 보내요. 음성은 맥 밖으로 나가지 않아요. Claude 사용량을 써요. 다음 녹음부터 적용돼요.", "Only the transcribed text is sent to Claude. Audio never leaves this Mac. Uses your Claude usage. Applies from the next recording.")
+    : T("claude 명령을 찾지 못했어요 (Claude Code 설치·로그인 필요)", "claude command not found (install and sign in to Claude Code)");
+
+  const summaryEngine = summary.engine || "off";
+  $("summaryEngine").value = summaryEngine;
+  $("summaryEngine").querySelectorAll('option[value^="claude:"]').forEach((option) => {
+    option.disabled = !summary.claude_available;
+  });
+  $("summaryEngineNote").hidden = summaryEngine === "off" && summary.claude_available;
+  $("summaryEngineNote").textContent = summary.claude_available
+    ? T("전사문 글자만 Claude로 보내요. 음성은 맥 밖으로 나가지 않아요. Claude 사용량을 써요. 다음 녹음부터 적용돼요.", "Only the transcript text is sent to Claude. Audio never leaves this Mac. Uses your Claude usage. Applies from the next recording.")
     : T("claude 명령을 찾지 못했어요 (Claude Code 설치·로그인 필요)", "claude command not found (install and sign in to Claude Code)");
   const hasLive = !!rec && live.state !== "off";
   $("liveControls").hidden = !hasLive;
@@ -583,6 +601,7 @@ $("stopBtn").onclick = () => send({ action: "stop" });
 $("pauseBtn").onclick = () => send({ action: S && S.recording && S.recording.paused ? "resume" : "pause" });
 $("liveEnabled").onchange = (e) => send({ action: "set_live", on: e.target.checked });
 $("liveEngine").onchange = (e) => send({ action: "set_live_engine", value: e.target.value });
+$("summaryEngine").onchange = (e) => send({ action: "set_summary_engine", value: e.target.value });
 $("shareLive").onchange = (e) => send({ action: "set_share", on: e.target.checked });
 $("openLive").onclick = () => send({ action: "open_live" });
 $("copyLive").onclick = () => send({ action: "copy_share" });

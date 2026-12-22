@@ -15,7 +15,7 @@ from pathlib import Path
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
-from . import i18n
+from . import i18n, summary
 from .i18n import t
 
 log = logging.getLogger(__name__)
@@ -178,6 +178,9 @@ def build_message(
         if total > 1:
             body += t(f"※ 오디오가 커서 {total}통으로 나눠 보냅니다. 이 메일은 1/{total}입니다.\n\n",
                       f"※ The recording is split across {total} emails because it is large. This is email 1/{total}.\n\n")
+        summary_text = summary.format_text(job.get("summary"), i18n.lang())
+        if summary_text:
+            body += f"{summary_text}\n\n"
         body += t("──────────── 전사문 ────────────\n\n",
                   "──────────── Transcript ────────────\n\n")
         body += transcript_text

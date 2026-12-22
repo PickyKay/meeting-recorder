@@ -20,8 +20,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from . import audio, i18n, labels, mailer, output, prefs, proc, transcribe
-from .config import HISTORY_PATH, JOBS_DIR, LEARNED_LABELS_PATH, load_config
+from . import audio, claudecli, i18n, labels, mailer, output, prefs, proc, summary, terms, transcribe
+from .config import DATA_DIR, HISTORY_PATH, JOBS_DIR, LEARNED_LABELS_PATH, load_config
 from .gcal import manual_meeting
 from .google_auth import AuthRequired, get_credentials, gmail_service
 from .notify import notify
@@ -418,11 +418,58 @@ class Worker(threading.Thread):
         segments = json.loads(job.file(SEGMENTS).read_text(encoding="utf-8"))
         transcript_text = transcribe.segments_to_text(segments)
         header = mailer.meeting_info_text(job.data, [])
-        job.file(TRANSCRIPT).write_text(f"{header}\n\n{'─' * 40}\n\n{transcript_text}\n", encoding="utf-8")
+        summary_text = summary.format_text(job.data.get("summary"), i18n.lang())
+        middle = f"{summary_text}\n\n" if summary_text else ""
+        job.file(TRANSCRIPT).write_text(
+            f"{header}\n\n{middle}{'─' * 40}\n\n{transcript_text}\n", encoding="utf-8"
+        )
         return transcript_text
+
+    def _summarize(self, job: Job, cfg: dict) -> None:
+        """요약은 최대 두 번 시도하되 실패해도 저장·발송을 계속한다."""
+        if job.data.get("summary") is not None:
+            return
+        engine = prefs.summary_engine()
+        if engine == "off":
+            return
+        try:
+            segments = json.loads(job.file(SEGMENTS).read_text(encoding="utf-8"))
+            speech_chars = sum(len(str(segment.get("text") or "").strip()) for segment in segments)
+            if not segments or speech_chars < 200:
+                job.data["summary"] = {"skipped": "short"}
+                job.save()
+                return
+            previous_current = self.current
+            self.current = (job.title, i18n.t("요약 만드는 중", "Writing summary"))
+            self._changed()
+            try:
+                transcript_text = transcribe.segments_to_text(segments)
+                term_path = str((cfg.get("live") or {}).get("terms_file") or DATA_DIR / "terms.csv")
+                glossary = claudecli.glossary_lines(terms.load(term_path))
+                result = summary.summarize(
+                    transcript_text, job.title, engine, glossary,
+                    timeout=float((cfg.get("summary") or {}).get("timeout_sec", 240)),
+                )
+            finally:
+                self.current = previous_current
+                self._changed()
+        except proc.Cancelled:
+            raise
+        except Exception as e:
+            attempts = int(job.data.get("summary_attempts", 0)) + 1
+            job.data["summary_attempts"] = attempts
+            if attempts >= 2:
+                job.data["summary"] = {"error": str(e)}
+            job.save()
+            log.warning("요약 실패 (발송은 계속): %s", e)
+            return
+        job.data["summary"] = result
+        job.save()
+        log.info("요약 완료: %s, %.1f초, $%.4f", result["engine"], result["sec"], result["cost_usd"])
 
     def _deliver(self, job: Job, cfg: dict) -> None:
         """결과 보내기: 내 맥 폴더 및/또는 Gmail (설정 delivery, 기본은 Google 연결 여부로 자동)."""
+        self._summarize(job, cfg)
         delivery = job.data.get("delivery") or output.resolve_delivery(cfg)
         job.data["delivery"] = delivery  # 재시도 중에 바뀌지 않게
         if output.archive_enabled(cfg) and not job.data.get("archived_transcript"):
