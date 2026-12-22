@@ -58,6 +58,14 @@ def test_english_transcript_has_english_header_and_body():
     assert not HANGUL.search(transcript)
 
 
+def test_english_pause_line():
+    job = _job()
+    job["recording"]["pauses"] = [
+        {"at": "2026-12-22T10:10:00+09:00", "resumed": "2026-12-22T10:11:05+09:00"},
+    ]
+    assert "Paused: 1 time(s), 1m 5s in total" in mailer.meeting_info_text(job, [])
+
+
 def test_english_email_subject_and_body_have_no_hangul():
     job = _job()
     message = mailer.build_message(

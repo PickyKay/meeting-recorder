@@ -26,6 +26,7 @@
     .hidden { display: none !important; }
     #pending { margin-top: 12px; padding: 10px 15px; color: var(--muted); font-size: calc(14px + var(--font) * 1px); white-space: pre-wrap; }
     #listening { display: block; margin-bottom: 5px; color: #d64545; font-size: 13px; }
+    #paused { margin-bottom: 10px; padding: 8px 10px; border-radius: 8px; background: var(--card); color: var(--muted); font-weight: 700; }
     #ended { position: sticky; top: 66px; z-index: 2; margin: 0 auto 12px; border-radius: 10px; padding: 11px; text-align: center; background: #6558d3; color: white; }
     #latest { position: fixed; right: 16px; bottom: 18px; z-index: 4; border: 0; border-radius: 999px; box-shadow: 0 3px 14px #0004; color: white; background: var(--accent); }
     @media (max-width: 420px) { header { gap: 6px; padding: 8px; } button { min-width: 38px; padding: 6px 8px; } main { padding-inline: 9px; } }
@@ -41,6 +42,7 @@
     <div class="group"><button id="speech" aria-label="번역 읽기">🔊</button></div>
   </header>
   <main>
+    <div id="paused" class="hidden"></div>
     <div id="ended" class="hidden">미팅이 끝났어요 · The meeting has ended</div>
     <div id="history" aria-live="polite"></div>
     <div id="pending" class="hidden"><span id="listening" class="hidden">● 듣는 중</span><span id="pendingText"></span></div>
@@ -64,6 +66,7 @@
     $("#speech").setAttribute("aria-label", T("번역 읽기", "Read translation"));
     $("#ended").textContent = T("미팅이 끝났어요 · The meeting has ended", "The meeting has ended");
     $("#listening").textContent = T("● 듣는 중", "● Listening");
+    $("#paused").textContent = T("일시정지됨", "Paused");
     $("#latest").textContent = T("↓ 최신", "↓ Latest");
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("meetrec-live") || "{}"); } catch (_) {}
@@ -174,8 +177,9 @@
     }
     function setStatus(data) {
       const pending = data.pending || "";
+      $("#paused").classList.toggle("hidden", !data.paused);
       if ($("#pendingText").textContent !== pending) $("#pendingText").textContent = pending;
-      $("#listening").classList.toggle("hidden", !data.speaking);
+      $("#listening").classList.toggle("hidden", data.paused || !data.speaking);
       $("#pending").classList.toggle("hidden", !pending && !data.speaking);
       if (stick) scrollBottom();
     }

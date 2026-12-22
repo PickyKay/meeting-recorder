@@ -43,6 +43,7 @@ def test_live_config_defaults_and_paths(tmp_path, monkeypatch):
         "soft_cut_sec": 4.0,
         "soft_pause_sec": 0.25,
     }
+    assert cfg["hotkey_pause"] == "ctrl+alt+cmd+p"
 
 
 def test_live_config_keeps_explicit_files(tmp_path, monkeypatch):

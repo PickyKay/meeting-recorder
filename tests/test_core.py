@@ -156,6 +156,26 @@ def test_recorder_writer_produces_pcm(tmp_path):
     assert r.system_peak == pytest.approx(0.1) and r.mic_peak == pytest.approx(0.1)
 
 
+def test_recorder_pause_discards_callbacks_and_excludes_time(tmp_path, monkeypatch):
+    import meetrec.recorder as module
+
+    now = [200.0]
+    monkeypatch.setattr(module.time, "time", lambda: now[0])
+    r = Recorder("dummy", tmp_path / "rec.pcm", DEFAULTS["mix"])
+    r.started_at = now[0]
+    now[0] = 204.0
+    r.pause()
+    status = type("Status", (), {"input_overflow": False})()
+    r._callback(np.ones((8, 3), dtype=np.float32), 8, None, status)
+    assert r.paused and r._q.empty() and r.elapsed == 4.0
+    now[0] = 214.0
+    assert r.elapsed == 4.0
+    r.resume()
+    now[0] = 217.0
+    r._callback(np.ones((8, 3), dtype=np.float32), 8, None, status)
+    assert not r.paused and not r._q.empty() and r.elapsed == 7.0
+
+
 # ---------------- 오디오 압축·분할 ----------------
 
 def _make_pcm(path: Path, seconds: int, sr: int = 48000):
@@ -250,6 +270,15 @@ def test_build_message_single_and_split(tmp_path):
 
 def test_safe_filename():
     assert mailer.safe_filename('ABC/뷰티: "Q4" 리뷰') == "ABC_뷰티_Q4_리뷰"
+
+
+def test_meeting_info_includes_pause_count_and_total():
+    job = _job()
+    job["recording"]["pauses"] = [
+        {"at": "2026-11-17T14:10:00+09:00", "resumed": "2026-11-17T14:11:30+09:00"},
+        {"at": "2026-11-17T14:20:00+09:00", "resumed": "2026-11-17T14:20:30+09:00"},
+    ]
+    assert "일시정지: 2번, 합계 2분 0초" in mailer.meeting_info_text(job, [])
 
 
 def test_example_config_loads():

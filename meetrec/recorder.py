@@ -120,13 +120,30 @@ class Recorder:
         self.last_audio = time.monotonic()
         self.restarts = 0
         self._counted = False
+        self._paused_at: float | None = None
+        self._paused_total = 0.0
 
     # 오디오 스레드: 최대한 가볍게 큐에 넣기만 한다.
     def _callback(self, indata, frames, time_info, status):
         if status and status.input_overflow:
             self.overflows += 1
         self.last_audio = time.monotonic()
+        if self.paused:
+            return
         self._q.put(indata.copy())
+
+    @property
+    def paused(self) -> bool:
+        return self._paused_at is not None
+
+    def pause(self) -> None:
+        if not self.paused:
+            self._paused_at = time.time()
+
+    def resume(self) -> None:
+        if self.paused:
+            self._paused_total += time.time() - self._paused_at
+            self._paused_at = None
 
     @property
     def stalled_for(self) -> float:
@@ -251,4 +268,7 @@ class Recorder:
 
     @property
     def elapsed(self) -> float:
-        return 0.0 if self.started_at is None else time.time() - self.started_at
+        if self.started_at is None:
+            return 0.0
+        now = self._paused_at if self._paused_at is not None else time.time()
+        return now - self.started_at - self._paused_total

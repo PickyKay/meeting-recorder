@@ -80,6 +80,17 @@ def meeting_info_text(job: dict, label_names: list[str]) -> str:
         rec_line += f"–{re_:%H:%M}"
     rec_line += f" ({_fmt_dur(rec.get('duration_sec', 0))})"
     lines.append(rec_line)
+    pauses = rec.get("pauses") or []
+    if pauses:
+        paused_sec = sum(
+            max(0.0, (_dt(pause.get("resumed")) - _dt(pause.get("at"))).total_seconds())
+            for pause in pauses
+            if _dt(pause.get("at")) and _dt(pause.get("resumed"))
+        )
+        lines.append(t(
+            f"일시정지: {len(pauses)}번, 합계 {_fmt_dur(paused_sec)}",
+            f"Paused: {len(pauses)} time(s), {_fmt_dur(paused_sec)} in total",
+        ))
 
     org = m.get("organizer") or {}
     if org.get("email"):

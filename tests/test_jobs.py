@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 from email import message_from_bytes, policy
+from pathlib import Path
 
 import pytest
 
@@ -394,6 +395,42 @@ def test_transcript_archived_even_with_gmail_only(env):
     hist = json.loads((tmp / "history.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert hist["transcript"] == str(saved)
     assert not (tmp / "out").exists(), "Gmail로만 받으면 결과 폴더(녹음 파일)는 만들지 않음"
+
+
+def test_live_translation_is_archived_but_not_copied_to_delivery_folder(env):
+    fake, cfg, tmp = env
+    cfg["delivery"] = "folder"
+    cfg["audio"]["keep"] = False
+    jobs.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    job = jobs.Job.create()
+    job.data["meeting"] = {
+        "source": "manual", "title": "실시간 회의", "attendees": [],
+    }
+    job.data["recording"].update(
+        started_at="2026-11-17T14:02:00+09:00",
+        ended_at="2026-11-17T14:12:00+09:00", duration_sec=600,
+    )
+    job.file(jobs.SEGMENTS).write_text(
+        json.dumps([{"start": 1.0, "end": 2.0, "text": "안녕하세요"}], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (job.dir / "live.jsonl").write_text(
+        "\n".join(json.dumps(event, ensure_ascii=False) for event in [
+            {"type": "sentence", "id": 1, "t0": 1.0, "text": "안녕하세요"},
+            {"type": "translation", "id": 1, "text": "Hello", "failed": False},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    job.set_status("transcribed")
+
+    jobs.Worker(on_change=lambda: None)._deliver(job, cfg)
+
+    archived = Path(job.data["archived_live"])
+    assert archived.name == "2026-11-17 1402 실시간 회의 실시간 번역.txt"
+    assert "[00:00:01] 안녕하세요\n    → Hello" in archived.read_text(encoding="utf-8")
+    folder = Path(job.data["saved_folder"])
+    assert len([path for path in folder.iterdir() if not path.name.startswith(".")]) == 1
+    assert not list(folder.glob("*실시간 번역*"))
 
 
 def test_transcript_archived_before_mail_and_not_duplicated_on_retry(env):

@@ -47,6 +47,7 @@
   .hero-top { display: flex; align-items: center; gap: 12px; }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
   .hero.recording .dot { background: var(--rec); animation: pulse 1.4s ease-in-out infinite; }
+  .hero.recording.paused .dot { background: var(--muted); animation: none; }
   .hero.processing .dot { background: var(--accent); }
   @keyframes pulse { 50% { opacity: .3; } }
   .hero-text { flex: 1; min-width: 0; }
@@ -156,6 +157,7 @@
       </div>
       <button class="big start" id="startBtn" data-en="● Start recording">● 녹음 시작</button>
       <button class="big stop" id="stopBtn" data-en="■ Stop recording" hidden>■ 녹음 종료</button>
+      <button class="big" id="pauseBtn" data-en="⏸ Pause" hidden>⏸ 일시정지</button>
     </div>
     <div class="rec-info" id="recInfo" hidden>
       <span class="ri-text"><span id="recMode"></span> · 🎤 <span id="recMic"></span></span>
@@ -335,14 +337,17 @@ window.render = function (state) {
   const live = state.live || { enabled: false, state: "off" };
 
   // 상단 상태
-  $("hero").className = "card hero" + (rec ? " recording" : state.processing ? " processing" : "");
-  $("startBtn").hidden = !!rec; $("stopBtn").hidden = !rec;
+  $("hero").className = "card hero" + (rec ? " recording" + (rec.paused ? " paused" : "") : state.processing ? " processing" : "");
+  $("startBtn").hidden = !!rec; $("stopBtn").hidden = !rec; $("pauseBtn").hidden = !rec;
   $("startBtn").disabled = !state.can_record;
   $("stopBtn").title = T(`${state.hotkey || ""} 또는 노트북을 덮어도 종료돼요`, `${state.hotkey || ""} or close the laptop to stop`);
   $("startBtn").title = T(`단축키 ${state.hotkey || ""}`, `Shortcut ${state.hotkey || ""}`);
+  $("pauseBtn").title = T(`단축키 ${state.hotkey_pause || ""}`, `Shortcut ${state.hotkey_pause || ""}`);
   if (rec) {
-    $("stateText").textContent = T("녹음 중", "Recording");
-    recBase = { elapsed: rec.elapsed, at: performance.now() };
+    $("stateText").textContent = rec.paused ? T("일시정지됨", "Paused") : T("녹음 중", "Recording");
+    $("pauseBtn").textContent = rec.paused ? T("▶ 다시 시작", "▶ Resume") : T("⏸ 일시정지", "⏸ Pause");
+    recBase = rec.paused ? null : { elapsed: rec.elapsed, at: performance.now() };
+    $("elapsed").textContent = fmt(rec.elapsed);
     $("stateSub").textContent = rec.resolved ? rec.title : T("일정 확인 중…", "Checking calendar…");
     $("recMode").textContent = modeLabel(rec.mode) + (rec.mode_detected ? ` · ${rec.mode_detected}` : "");
     $("recMic").textContent = rec.mic || "-";
@@ -556,6 +561,7 @@ $("inSel").onchange = (e) => send({ action: "set_audio", kind: "input", uid: e.t
 $("outSel").onchange = (e) => send({ action: "set_audio", kind: "output", uid: e.target.value });
 $("startBtn").onclick = () => send({ action: "start", key: selected, mode: S ? S.mode : "inperson" });
 $("stopBtn").onclick = () => send({ action: "stop" });
+$("pauseBtn").onclick = () => send({ action: S && S.recording && S.recording.paused ? "resume" : "pause" });
 $("liveEnabled").onchange = (e) => send({ action: "set_live", on: e.target.checked });
 $("shareLive").onchange = (e) => send({ action: "set_share", on: e.target.checked });
 $("openLive").onclick = () => send({ action: "open_live" });

@@ -621,6 +621,8 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     jsonl = JsonlWriter(opts.get("out_jsonl"))
     chunks: queue.Queue = queue.Queue()
     translations: queue.Queue = queue.Queue()
+    control_commands: queue.Queue = queue.Queue()
+    paused_event = threading.Event()
     latencies: list[int] = []
     counters = {"sentences": 0, "audio_end": 0.0, "transcribed_end": 0.0}
     counters_lock = threading.Lock()
@@ -659,12 +661,13 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
             if not speaking and not held:
                 interim_text = ""
             pending = " ".join(part for part in (held, interim_text) if part).strip()
-            value = (speaking, pending, bool(interim_text), last_language)
+            paused = paused_event.is_set()
+            value = (speaking and not paused, pending, bool(interim_text), last_language, paused)
             if value == last_status:
                 return
             last_status = value
         publish({"type": "status", "speaking": value[0], "pending": value[1],
-                 "interim": value[2], "lang": value[3]})
+                 "interim": value[2], "lang": value[3], "paused": value[4]})
 
     chunk_timings: list[dict] = []
 
@@ -704,6 +707,10 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
             except queue.Empty:
                 emit_sentences(assembler.poll(time.time(), segmenter.speaking))
                 send_live_status()
+                if paused_event.is_set():
+                    last_interim_t0 = None
+                    last_interim_samples = 0
+                    continue
                 # 말이 방금 멈췄으면 미리 보기를 시작하지 않는다: 곧 발화가 끝나 확정 받아쓰기가 올 텐데 그 앞을 막게 된다
                 active = segmenter.active() if interim_sec > 0 and not segmenter.pausing else None
                 if active is None:
@@ -815,6 +822,9 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
             if command.get("cmd") == "stop":
                 stop_event.set()
                 return
+            if command.get("cmd") in ("pause", "resume"):
+                control_commands.put(command["cmd"])
+                continue
             if command.get("cmd") == "share":
                 on = bool(command.get("on"))
                 error = server.set_share(on, str(command.get("ip") or ""))
@@ -834,6 +844,43 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     file = None
     seen_file = False
     last_stats = time.monotonic()
+
+    def read_available() -> bool:
+        if file is None:
+            return False
+        data = file.read(192000)
+        if not data:
+            return False
+        if len(data) % 2:
+            data += file.read(1)
+        pcm = np.frombuffer(data, dtype="<i2")
+        samples = resampler.feed(pcm)
+        with counters_lock:
+            counters["audio_end"] += len(samples) / 16000
+        for chunk in segmenter.feed(samples, time.time()):
+            chunks.put(chunk)
+        send_live_status()
+        return True
+
+    def apply_controls() -> None:
+        nonlocal interim_text
+        while True:
+            try:
+                command = control_commands.get_nowait()
+            except queue.Empty:
+                return
+            if command == "pause" and not paused_event.is_set():
+                while read_available():
+                    pass
+                for chunk in segmenter.flush():
+                    chunks.put(chunk)
+                with status_lock:
+                    interim_text = ""
+                paused_event.set()
+                send_live_status()
+            elif command == "resume" and paused_event.is_set():
+                paused_event.clear()
+                send_live_status()
     try:
         if engine:
             engine.warm()
@@ -855,17 +902,11 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
                     else:
                         time.sleep(0.1)
                     continue
-            data = file.read(192000)
-            if data:
-                if len(data) % 2:
-                    data += file.read(1)
-                pcm = np.frombuffer(data, dtype="<i2")
-                samples = resampler.feed(pcm)
-                with counters_lock:
-                    counters["audio_end"] += len(samples) / 16000
-                for chunk in segmenter.feed(samples, time.time()):
-                    chunks.put(chunk)
-                send_live_status()
+            apply_controls()
+            if paused_event.is_set():
+                time.sleep(0.05)
+            elif read_available():
+                pass
             else:
                 if not path.exists():
                     stop_event.set()

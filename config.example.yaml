@@ -47,6 +47,7 @@ mix:
 
 # 전역 단축키. 수정키(ctrl, alt, cmd, shift) + 영문/숫자/F1~F12
 hotkey: ctrl+alt+cmd+r
+hotkey_pause: ctrl+alt+cmd+p       # 녹음 일시정지·다시 시작
 
 audio:
   keep: false               # false: 전사문만 보내고 녹음 파일은 전사 후 지움 | true: 메일·폴더에 녹음 파일(m4a)도

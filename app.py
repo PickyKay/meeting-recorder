@@ -145,6 +145,9 @@ class MeetingRecorderApp(rumps.App):
         self.prev_output: str | None = None
         self.hotkey: GlobalHotKey | None = None
         self.hotkey_label = ""
+        self.hotkey_pause: GlobalHotKey | None = None
+        self.hotkey_pause_label = ""
+        self.paused = False
         self._tick_count = 0
         self._dock_state: str | None = None
         self._dock_badge: str | None = None
@@ -181,6 +184,8 @@ class MeetingRecorderApp(rumps.App):
 
         self.console_item = rumps.MenuItem(t("콘솔 열기…", "Open console…"), callback=lambda _: self.open_console())
         self.toggle_item = rumps.MenuItem(t("녹음 시작", "Start recording"), callback=self.on_toggle)
+        self.pause_item = rumps.MenuItem(t("일시정지", "Pause"), callback=self.on_pause_toggle)
+        self.pause_item.hidden = True
         self.status_item = rumps.MenuItem(t("대기 중", "Idle"))
         self.queue_item = rumps.MenuItem(t("처리 대기 없음", "No recordings waiting"))
         self.retry_item = rumps.MenuItem(t("실패한 작업 지금 다시 시도", "Retry failed jobs now"), callback=self.on_retry)
@@ -197,6 +202,7 @@ class MeetingRecorderApp(rumps.App):
             self.console_item,
             None,
             self.toggle_item,
+            self.pause_item,
             self.status_item,
             self.queue_item,
             self.retry_item,
@@ -233,6 +239,15 @@ class MeetingRecorderApp(rumps.App):
                 f"단축키를 등록하지 못했습니다: {e}. 메뉴바 아이콘으로 녹음하세요.",
                 f"Could not register the shortcut: {e}. Use the menu bar icon to record.",
             ))
+        try:
+            self.hotkey_pause = GlobalHotKey(
+                self.cfg.get("hotkey_pause", "ctrl+alt+cmd+p"),
+                lambda: AppHelper.callAfter(self.on_pause_toggle),
+            )
+            self.hotkey_pause.register()
+            self.hotkey_pause_label = self.hotkey_pause.label
+        except Exception:
+            log.warning("일시정지 단축키 등록 실패", exc_info=True)
         self._install_app_menu()
         if _display_asleep():  # 노트북을 닫은 채(다크 웨이크 중) 앱이 다시 시작된 경우: 앱을 열 때까지 처리하지 않음
             self.worker.pause(t(
@@ -271,13 +286,22 @@ class MeetingRecorderApp(rumps.App):
         self.log_item.title = t("로그 보기", "View log")
         self.quit_item.title = t("종료", "Quit")
         hk = f"  ({self.hotkey_label})" if self.hotkey_label else ""
+        pause_hk = f"  ({self.hotkey_pause_label})" if self.hotkey_pause_label else ""
         s = summary or self.worker.summary()
         if self.recorder:
             self.toggle_item.title = t(f"녹음 종료{hk}", f"Stop recording{hk}")
+            self.pause_item.title = t(
+                f"{'다시 시작' if self.paused else '일시정지'}{pause_hk}",
+                f"{'Resume' if self.paused else 'Pause'}{pause_hk}",
+            )
+            self.pause_item.hidden = False
+            self.pause_item._menuitem.setEnabled_(True)
             title = self.job.title if self.job and self.job.data.get("meeting") else t("일정 확인 중…", "Checking calendar…")
             self.status_item.title = t(f"녹음 중: {title}", f"Recording: {title}")
         else:
             self.toggle_item.title = t(f"녹음 시작{hk}", f"Start recording{hk}")
+            self.pause_item.hidden = True
+            self.pause_item._menuitem.setEnabled_(False)
             if s["current"]:
                 self.status_item.title = t(
                     f"처리 중: {s['current'][0]} ({s['current'][1]})",
@@ -315,7 +339,7 @@ class MeetingRecorderApp(rumps.App):
             return
         self._tick_count += 1
         if self.recorder:
-            self.title = f"{ICON_REC} {_fmt_elapsed(self.recorder.elapsed)}"
+            self.title = f"{'⏸' if self.paused else ICON_REC} {_fmt_elapsed(self.recorder.elapsed)}"
             self._update_dock()
             if self._tick_count % 2 == 0:
                 self._watch_recording()
@@ -377,7 +401,7 @@ class MeetingRecorderApp(rumps.App):
     def _watch_recording(self) -> None:
         """녹음 중 2초마다: 오디오가 끊겼으면 다시 연결, 소리 출력이 바뀌었으면 녹음 경로로 다시 연결."""
         rec = self.recorder
-        if rec is None:
+        if rec is None or self.paused:
             return
         if self._tick_count % 10 == 0:
             self._detect_call_during_recording()
@@ -630,7 +654,7 @@ class MeetingRecorderApp(rumps.App):
                 nsapp.setApplicationIconImage_(appicon.image(512, state))
                 self._dock_state = state
             if self.recorder:
-                badge = _fmt_elapsed(self.recorder.elapsed)
+                badge = "⏸" if self.paused else _fmt_elapsed(self.recorder.elapsed)
             else:
                 s = summary or self.worker.summary()
                 badge = "…" if s["current"] else ("⏸" if s["paused"] and s["pending"] else ("!" if s["failing"] else ""))
@@ -663,6 +687,10 @@ class MeetingRecorderApp(rumps.App):
         if self.recorder:
             elapsed = _fmt_elapsed(self.recorder.elapsed)
             menu.addItem_(self._menu_item(t(f"녹음 종료 ({elapsed})", f"Stop recording ({elapsed})"), "d_toggle", self.on_toggle))
+            menu.addItem_(self._menu_item(
+                t("다시 시작" if self.paused else "일시정지", "Resume" if self.paused else "Pause"),
+                "d_pause", self.on_pause_toggle,
+            ))
         else:
             menu.addItem_(self._menu_item(t("녹음 시작", "Start recording"), "d_toggle", self.on_toggle))
         menu.addItem_(self._menu_item(self.status_item.title))
@@ -693,6 +721,11 @@ class MeetingRecorderApp(rumps.App):
             sub.setAutoenablesItems_(False)
             sub.addItem_(self._menu_item(t("콘솔 열기", "Open console"), "m_console", self.open_console, "0"))
             sub.addItem_(self._menu_item(t("녹음 시작/종료", "Start/stop recording"), "m_toggle", self.on_toggle))
+            if self.recorder:
+                sub.addItem_(self._menu_item(
+                    t("다시 시작" if self.paused else "일시정지", "Resume" if self.paused else "Pause"),
+                    "m_pause", self.on_pause_toggle,
+                ))
             sub.addItem_(self._menu_item(
                 t("설정 파일 열기…", "Open config file…"), "m_config", lambda: self.on_open_config(None), ","
             ))
@@ -977,6 +1010,7 @@ class MeetingRecorderApp(rumps.App):
                 "attendees_text": ", ".join(a["email"] for a in (meeting or {}).get("attendees", [])[:8]),
                 "elapsed": self.recorder.elapsed,
                 "started": datetime.fromisoformat(self.job.data["recording"]["started_at"]).strftime("%H:%M"),
+                "paused": self.paused,
             }
             rinfo = self.job.data.get("recording") or {}
             lv_sys, lv_mic = self.recorder.levels() if hasattr(self.recorder, "levels") else (0.0, 0.0)
@@ -1041,6 +1075,7 @@ class MeetingRecorderApp(rumps.App):
                            if self.recorder else None),
             },
             "hotkey": self.hotkey_label,
+            "hotkey_pause": self.hotkey_pause_label,
             "can_record": True,
             "recording": recording,
             "processing": f"{s['current'][0]} · {s['current'][1]}" if s["current"] else (
@@ -1110,6 +1145,10 @@ class MeetingRecorderApp(rumps.App):
         elif action == "stop":
             if self.recorder:
                 self.stop_recording()
+        elif action == "pause":
+            self.pause_recording()
+        elif action == "resume":
+            self.resume_recording()
         elif action == "create_meeting":
             title = str(msg.get("title") or "").strip()
             if title:
@@ -1289,6 +1328,8 @@ class MeetingRecorderApp(rumps.App):
             )
             self.live = session
             session.start()
+            if self.paused:
+                session.set_paused(True)
         except Exception as e:
             self.live = None
             log.exception("실시간 번역 시작 실패")
@@ -1490,9 +1531,11 @@ class MeetingRecorderApp(rumps.App):
             job.data["meeting"] = meeting
         job.save()
         self.recorder, self.job = rec, job
+        self.paused = False
         if prefs.live_enabled():
             self._start_live_session()
         self.title = f"{ICON_REC} 00:00"
+        self._install_app_menu()
         self.refresh()
         log.info("녹음 시작: %s → %s (%s 미팅, 마이크 %s)", meeting["title"] if meeting else "(일정 확인 중)",
                  ", ".join(job.data["recipients"]), callmode.MODE_LABEL.get(mode, mode), self._rec_audio.get("input") or "-")
@@ -1557,17 +1600,21 @@ class MeetingRecorderApp(rumps.App):
                 log.exception("녹음 중지 실패")
             self._stop_live_session()
             self.recorder, self.job = None, None
+            self.paused = False
             self._restore_output()
             self._remove_recording_devices()
             self._rec_listen_uid = None
+        self.paused = False
         job.delete()
         log.info("녹음 취소: %s", job.id)
         notify(i18n.app_name(), t("녹음을 취소하고 파일을 지웠습니다.", "Recording canceled and file deleted."))
+        self._install_app_menu()
         self.refresh()
 
     def stop_recording(self, reason: str = ""):
         rec, job = self.recorder, self.job
         self.recorder, self.job = None, None
+        self.paused = False
         self._warning = None
         self._stall_notified = False
         self._silent_notified = False
@@ -1585,6 +1632,10 @@ class MeetingRecorderApp(rumps.App):
         self._restore_output()
         self._remove_recording_devices()
         self._rec_listen_uid = None
+        ended_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        pauses = job.data["recording"].get("pauses") or []
+        if pauses and not pauses[-1].get("resumed"):
+            pauses[-1]["resumed"] = ended_at
         min_sec = float(self.cfg.get("min_duration_sec", 30))
         if duration < min_sec:
             job.delete()
@@ -1593,11 +1644,12 @@ class MeetingRecorderApp(rumps.App):
                 f"{int(min_sec)}초 미만 녹음이라 저장하지 않고 지웠어요.",
                 f"Recording was shorter than {int(min_sec)} seconds, so it was deleted without saving.",
             ))
+            self._install_app_menu()
             self.refresh()
             self.push_console()
             return
         job.data["recording"].update(
-            ended_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            ended_at=ended_at,
             duration_sec=duration,
             audio_check={
                 "system_peak": rec.system_peak,
@@ -1617,7 +1669,51 @@ class MeetingRecorderApp(rumps.App):
             ))
         else:
             job.set_status("awaiting_meeting")
+        self._install_app_menu()
         self.refresh()
+
+    def pause_recording(self) -> None:
+        if not self.recorder or not self.job or self.paused:
+            return
+        self.recorder.pause()
+        at = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.job.data["recording"].setdefault("pauses", []).append({"at": at})
+        self.job.save()
+        self.paused = True
+        if self.live:
+            self.live.set_paused(True)
+        notify(i18n.app_name(), t("녹음 일시정지", "Recording paused"))
+        self._install_app_menu()
+        self.refresh()
+
+    def resume_recording(self) -> None:
+        if not self.recorder or not self.job or not self.paused:
+            return
+        try:
+            self.recorder.resume()
+        except Exception as e:
+            log.exception("녹음 다시 시작 실패")
+            dialogs.info(t("녹음을 다시 시작할 수 없습니다", "Cannot resume recording"), f"{e}")
+            return
+        resumed = datetime.now().astimezone().isoformat(timespec="seconds")
+        pauses = self.job.data["recording"].setdefault("pauses", [])
+        if pauses and not pauses[-1].get("resumed"):
+            pauses[-1]["resumed"] = resumed
+        self.job.save()
+        self.paused = False
+        if self.live:
+            self.live.set_paused(False)
+        notify(i18n.app_name(), t("녹음 다시 시작", "Recording resumed"))
+        self._install_app_menu()
+        self.refresh()
+
+    def on_pause_toggle(self, _=None) -> None:
+        if not self.recorder:
+            return
+        if self.paused:
+            self.resume_recording()
+        else:
+            self.pause_recording()
 
     # ------------------------------------------------------------------ 메뉴
     def on_retry(self, _):

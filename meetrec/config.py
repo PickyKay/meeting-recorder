@@ -61,6 +61,7 @@ DEFAULTS: dict = {
     "auto_devices": True,  # 녹음용 통합 기기·다중 출력 기기를 앱이 자동으로 만들고 맞춤
     "mic_device": "",  # 비우면 맥북 내장 마이크
     "hotkey": "ctrl+alt+cmd+r",
+    "hotkey_pause": "ctrl+alt+cmd+p",
     "mix": {
         "system_channels": [1, 2],
         "mic_channels": [3],

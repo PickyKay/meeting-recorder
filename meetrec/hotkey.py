@@ -46,6 +46,9 @@ class _EventTypeSpec(ctypes.Structure):
 
 
 _HANDLER = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+_CALLBACKS: dict[int, Callable[[], None]] = {}
+_CFUNC = None
+_HANDLER_REF = ctypes.c_void_p()
 
 
 def parse(spec: str) -> tuple[int, int, str]:
@@ -68,13 +71,60 @@ def parse(spec: str) -> tuple[int, int, str]:
     return _KEYCODES[key], mods, label
 
 
+def next_hotkey_id(used: set[int]) -> int:
+    """등록 중인 ID와 겹치지 않는 양의 ID를 고른다."""
+    hotkey_id = 1
+    while hotkey_id in used:
+        hotkey_id += 1
+    return hotkey_id
+
+
+def dispatch(callbacks: dict[int, Callable[[], None]], hotkey_id: int) -> bool:
+    """Carbon 이벤트 ID에 맞는 콜백만 실행한다."""
+    callback = callbacks.get(hotkey_id)
+    if callback is None:
+        return False
+    callback()
+    return True
+
+
+def _install_handler(carbon, target) -> None:
+    global _CFUNC
+    if _CFUNC is not None:
+        return
+    carbon.GetEventParameter.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    carbon.GetEventParameter.restype = ctypes.c_int32
+
+    def _on_event(_call_ref, event, _user):
+        hotkey = _EventHotKeyID()
+        err = carbon.GetEventParameter(
+            event, _fourcc("----"), _fourcc("hkid"), None,
+            ctypes.sizeof(hotkey), None, ctypes.byref(hotkey),
+        )
+        if err == 0 and hotkey.signature == _fourcc("MRec"):
+            try:
+                dispatch(_CALLBACKS, int(hotkey.id))
+            except Exception:
+                log.exception("단축키 콜백 오류")
+        return 0
+
+    _CFUNC = _HANDLER(_on_event)  # GC 방지를 위해 모듈에 보관
+    spec = _EventTypeSpec(_fourcc("keyb"), 5)  # kEventClassKeyboard, kEventHotKeyPressed
+    err = carbon.InstallEventHandler(target, _CFUNC, 1, ctypes.byref(spec), None, ctypes.byref(_HANDLER_REF))
+    if err != 0:
+        _CFUNC = None
+        raise OSError(t(f"InstallEventHandler 실패 ({err})", f"InstallEventHandler failed ({err})"))
+
+
 class GlobalHotKey:
     def __init__(self, spec: str, callback: Callable[[], None]):
         self.keycode, self.mods, self.label = parse(spec)
         self.callback = callback
         self._ref = ctypes.c_void_p()
-        self._handler_ref = ctypes.c_void_p()
-        self._cfunc = None
+        self.hotkey_id: int | None = None
 
     def register(self) -> None:
         carbon = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon")
@@ -90,24 +140,16 @@ class GlobalHotKey:
         ]
         carbon.RegisterEventHotKey.restype = ctypes.c_int32
 
-        def _on_event(_call_ref, _event, _user):
-            try:
-                self.callback()
-            except Exception:
-                log.exception("단축키 콜백 오류")
-            return 0
-
-        self._cfunc = _HANDLER(_on_event)  # GC 방지를 위해 보관
         target = carbon.GetApplicationEventTarget()
-        spec = _EventTypeSpec(_fourcc("keyb"), 5)  # kEventClassKeyboard, kEventHotKeyPressed
-        err = carbon.InstallEventHandler(target, self._cfunc, 1, ctypes.byref(spec), None, ctypes.byref(self._handler_ref))
-        if err != 0:
-            raise OSError(t(f"InstallEventHandler 실패 ({err})", f"InstallEventHandler failed ({err})"))
-        hk_id = _EventHotKeyID(_fourcc("MRec"), 1)
+        _install_handler(carbon, target)
+        self.hotkey_id = next_hotkey_id(set(_CALLBACKS))
+        hk_id = _EventHotKeyID(_fourcc("MRec"), self.hotkey_id)
         err = carbon.RegisterEventHotKey(self.keycode, self.mods, hk_id, target, 0, ctypes.byref(self._ref))
         if err != 0:
+            self.hotkey_id = None
             raise OSError(t(
                 f"단축키 등록 실패 ({err}) — 다른 앱이 같은 조합을 쓰고 있을 수 있습니다",
                 f"Could not register shortcut ({err}) — another app may be using it.",
             ))
+        _CALLBACKS[self.hotkey_id] = self.callback
         log.info("전역 단축키 등록: %s", self.label)

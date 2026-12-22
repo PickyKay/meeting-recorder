@@ -403,3 +403,75 @@ def test_worker_growing_pcm_to_sse_and_clean_stop(tmp_path, caplog):
     assert all(value >= 0 for value in rows[1]["stages"].values())
     assert any("live translate" in record.message and "refs=0" in record.message
                for record in caplog.records)
+
+
+def test_worker_pause_flushes_utterance_and_resume_updates_status(tmp_path):
+    pcm = tmp_path / "live.pcm"
+    pcm.write_bytes(b"")
+    read_control, write_control = os.pipe()
+    control_reader = os.fdopen(read_control, "r", encoding="utf-8", buffering=1)
+    control_writer = os.fdopen(write_control, "w", encoding="utf-8", buffering=1)
+    status = io.StringIO()
+    calls = []
+
+    def transcribe(audio, options):
+        calls.append(bool(options.get("interim")))
+        return "ko", "멈추기 전 문장"
+
+    result = []
+    options = {
+        "pcm": str(pcm), "samplerate": 48000, "start_byte": 0,
+        "token": "pause", "port": 0, "languages": ["ko"],
+        "silence_sec": 0.6, "max_chunk_sec": 9.0, "interim_sec": 10.0,
+        "out_jsonl": str(tmp_path / "live.jsonl"), "translate": {},
+    }
+    thread = threading.Thread(target=lambda: result.append(run(
+        options, transcribe_chunk=transcribe, translate_text=lambda *_args: "Paused sentence",
+        stdin=control_reader, stdout=status, page=b"page")))
+    thread.start()
+    ready = _wait_until(lambda: next((json.loads(line) for line in status.getvalue().splitlines()
+                                     if json.loads(line).get("event") == "ready"), None))
+    response = urllib.request.urlopen(f"http://127.0.0.1:{ready['port']}/pause/events", timeout=5)
+    received = []
+
+    def read_events():
+        while True:
+            try:
+                line = response.readline()
+            except OSError:
+                return
+            if not line:
+                return
+            if line.startswith(b"data: "):
+                received.append(json.loads(line[6:]))
+                if received[-1].get("type") == "ended":
+                    return
+
+    reader = threading.Thread(target=read_events)
+    reader.start()
+    pcm.write_bytes((np.ones(48000, dtype=np.int16) * 5000).tobytes())
+    _wait_until(lambda: any(event.get("type") == "status" and event.get("speaking")
+                            for event in received))
+    control_writer.write('{"cmd":"pause"}\n')
+    control_writer.flush()
+    _wait_until(lambda: any(event.get("type") == "status" and event.get("paused") is True
+                            for event in received))
+    _wait_until(lambda: any(event.get("type") == "sentence" for event in received))
+    calls_during_pause = len(calls)
+    time.sleep(0.25)
+    assert len(calls) == calls_during_pause
+
+    control_writer.write('{"cmd":"resume"}\n')
+    control_writer.flush()
+    _wait_until(lambda: any(event.get("type") == "status" and event.get("paused") is False
+                            for event in received))
+    control_writer.write('{"cmd":"stop"}\n')
+    control_writer.flush()
+    thread.join(5)
+    reader.join(2)
+    response.close()
+    control_writer.close()
+    control_reader.close()
+
+    assert result == [0]
+    assert calls[-1] is False and calls.count(False) == 1

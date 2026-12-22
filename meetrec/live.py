@@ -499,6 +499,35 @@ def qr_png_data_url(text: str) -> str:
         return ""
 
 
+def live_record_text(events: list[dict], title: str) -> str:
+    """실시간 문장·번역 이벤트를 사람이 읽는 기록으로 만든다."""
+    translations = {
+        event.get("id"): event.get("text", "").strip()
+        for event in events
+        if event.get("type") == "translation" and not event.get("failed") and event.get("text")
+    }
+    lines = [
+        title,
+        i18n.t(
+            "실시간 번역 기록 (회의 중 화면에 보인 그대로)",
+            "Live translation record (as shown during the meeting)",
+        ),
+        "",
+    ]
+    for event in events:
+        if event.get("type") != "sentence":
+            continue
+        seconds = max(0, int(float(event.get("t0") or 0)))
+        h, remainder = divmod(seconds, 3600)
+        m, s = divmod(remainder, 60)
+        lines.append(f"[{h:02d}:{m:02d}:{s:02d}] {str(event.get('text') or '').strip()}")
+        translated = translations.get(event.get("id"))
+        if translated:
+            lines.append(f"    → {translated}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 class LiveSession:
     """앱에서 실시간 전사 worker 프로세스를 관리한다."""
 
@@ -561,6 +590,7 @@ class LiveSession:
         self._stderr = None
         self._data = {
             "state": "starting", "error": "", "url": "", "translator": "starting",
+            "paused": False,
             "share": {"on": False, "pending": False, "url": "", "qr": "", "error": ""},
             "stats": {},
         }
@@ -685,6 +715,12 @@ class LiveSession:
                 "error": "",
             }
         self._send({"cmd": "share", "on": True, "ip": address})
+        self._changed()
+
+    def set_paused(self, on: bool) -> None:
+        with self._lock:
+            self._data["paused"] = bool(on)
+        self._send({"cmd": "pause" if on else "resume"})
         self._changed()
 
     def stop(self) -> None:

@@ -446,6 +446,24 @@ class Worker(threading.Thread):
                 job.data.pop("archive_error", None)
                 log.info("전사문 보관: %s", path)
             job.save()
+        live_jsonl = job.dir / "live.jsonl"
+        if (job.data.get("archived_transcript") and not job.data.get("archived_live")
+                and live_jsonl.exists() and live_jsonl.stat().st_size):
+            try:
+                from .live import live_record_text
+
+                events = [json.loads(line) for line in live_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+                transcript_path = Path(job.data["archived_transcript"])
+                live_path = transcript_path.with_name(
+                    transcript_path.stem + i18n.t(" 실시간 번역", " live translation") + ".txt"
+                )
+                live_path.write_text(live_record_text(events, job.title), encoding="utf-8")
+            except Exception as e:
+                log.warning("실시간 번역 기록 보관 실패 (발송은 계속): %s", e)
+            else:
+                job.data["archived_live"] = str(live_path)
+                job.save()
+                log.info("실시간 번역 기록 보관: %s", live_path)
         if "folder" in delivery and not job.data.get("saved_folder"):
             self._write_transcript(job)
             m4a = job.file(M4A) if keep_audio(cfg) and job.file(M4A).exists() else None

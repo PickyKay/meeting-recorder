@@ -61,6 +61,8 @@ class TapRecorder:
         self._last_frames = -1
         self._peak_base = (0.0, 0.0)  # 다시 연결하기 전까지의 최댓값
         self._now = (0.0, 0.0, 0.0)   # (시스템, 마이크, 받은 시각): 최근 1초 소리 크기 (콘솔 표시용)
+        self._paused_at: float | None = None
+        self._paused_total = 0.0
 
     # ---------------------------------------------------------------- 하위 프로세스
     def _spawn(self) -> None:
@@ -143,7 +145,39 @@ class TapRecorder:
 
     @property
     def elapsed(self) -> float:
-        return 0.0 if self.started_at is None else time.time() - self.started_at
+        if self.started_at is None:
+            return 0.0
+        now = self._paused_at if self._paused_at is not None else time.time()
+        return now - self.started_at - self._paused_total
+
+    @property
+    def paused(self) -> bool:
+        return self._paused_at is not None
+
+    def pause(self) -> None:
+        if self.paused:
+            return
+        self._peak_base = (self.system_peak, self.mic_peak)
+        self._paused_at = time.time()
+        self._kill()
+
+    def resume(self) -> None:
+        if not self.paused:
+            return
+        try:
+            try:
+                self._spawn()
+            except RuntimeError:
+                if not self.fallback_mic_uid or self.fallback_mic_uid == self.mic_uid:
+                    raise
+                log.warning("마이크(%s)를 쓸 수 없어 %s로 바꿔 계속 녹음", self.mic_uid, self.fallback_mic_uid)
+                self.mic_uid = self.fallback_mic_uid
+                self._spawn()
+        except Exception:
+            self._kill()
+            raise
+        self._paused_total += time.time() - self._paused_at
+        self._paused_at = None
 
     @property
     def frames_written(self) -> int:
@@ -151,6 +185,8 @@ class TapRecorder:
 
     def levels(self) -> tuple[float, float]:
         """최근 1초의 (시스템 소리, 마이크) 최대 크기. 도우미 보고가 끊겼으면 0."""
+        if self.paused:
+            return 0.0, 0.0
         sys_now, mic_now, at = self._now
         if time.monotonic() - at > 3.0:
             return 0.0, 0.0
@@ -159,6 +195,8 @@ class TapRecorder:
     @property
     def stalled_for(self) -> float:
         """도우미가 마지막으로 소리를 기록한 뒤 지난 시간(초). 도우미가 죽었으면 크게."""
+        if self.paused:
+            return 0.0
         if self._proc is None or self._proc.poll() is not None:
             return 999.0
         return time.monotonic() - self.last_audio

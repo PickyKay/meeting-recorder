@@ -209,6 +209,13 @@ def test_live_session_defaults_and_explicit_paths(tmp_path, monkeypatch):
     assert session.options["translate"] == {"model": "", "server": "/tmp/server"}
     assert session.options["start_byte"] == 0
 
+    sent = []
+    session._send = sent.append
+    session.set_paused(True)
+    assert session.state()["paused"] is True and sent[-1] == {"cmd": "pause"}
+    session.set_paused(False)
+    assert session.state()["paused"] is False and sent[-1] == {"cmd": "resume"}
+
 
 def test_lan_ip_validation(monkeypatch):
     class FakeSocket:
@@ -295,3 +302,18 @@ def test_drop_repeats_keeps_first_sentence():
     assert live.drop_repeats("The orders are confirmed. The orders are conf") == "The orders are confirmed."
     assert live.drop_repeats("네. 네. 알겠습니다.") == "네. 네. 알겠습니다."      # 짧은 말은 건드리지 않는다
     assert live.drop_repeats("  한 번만 말했어요. ") == "한 번만 말했어요."
+
+
+def test_live_record_text_keeps_sentence_order_and_valid_translations():
+    live.i18n.use("ko")
+    events = [
+        {"type": "sentence", "id": 1, "t0": 1.2, "text": "안녕하세요"},
+        {"type": "translation", "id": 1, "text": "Hello", "failed": False},
+        {"type": "sentence", "id": 2, "t0": 3661, "text": "다음 안건"},
+        {"type": "translation", "id": 2, "text": "", "failed": True},
+    ]
+    text = live.live_record_text(events, "주간 회의")
+    assert text.startswith("주간 회의\n실시간 번역 기록 (회의 중 화면에 보인 그대로)\n")
+    assert "[00:00:01] 안녕하세요\n    → Hello" in text
+    assert "[01:01:01] 다음 안건" in text
+    assert text.count("→") == 1
