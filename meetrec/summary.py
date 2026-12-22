@@ -11,6 +11,8 @@ from . import claudecli, i18n, proc
 
 ENGINES = ("off", "claude:haiku", "claude:sonnet", "claude:fable")
 _LIMITS = {"decisions": 5, "actions": 7, "points": 7}
+_I_KO = "제가"  # i18n: keep
+_UNKNOWN_KO = "발언자 미상"  # i18n: keep
 _SCHEMA = {
     "type": "object",
     "properties": {
@@ -24,14 +26,31 @@ _SCHEMA = {
 
 def system_prompt(glossary_lines=()) -> str:
     """요약 요청용 고정 지침. 용어표만 입력에 따라 붙인다."""
-    prompt = """You write the summary that goes on top of a meeting transcript.
-The user message is a meeting transcript produced by speech recognition: it has timestamps, may mix Korean and English, has no speaker names, and contains recognition errors and garbled lines. Ignore lines that are clearly garbage.
-Write for someone who missed the meeting. Be specific (who, what, by when, numbers). Do not invent anything that is not supported by the transcript; if something is unclear, leave it out. Use the glossary spelling for names and terms.
-Return three lists, each in Korean and in English (the English is a faithful translation of the Korean, same items, same order):
-- decisions: what was decided or agreed (empty list if none)
-- actions: action items as "owner: task (deadline)" when the owner or deadline was said; never guess an owner
-- points: the main topics and important facts, most important first
-Keep it short: at most 5 decisions, 7 actions, 7 points; one sentence each. Korean in plain written style."""  # i18n: keep
+    prompt = (
+        "You write the summary that goes on top of a meeting transcript.\n"
+        "The user message is a meeting transcript produced by speech recognition: it has timestamps, may mix Korean "
+        "and English, has no speaker names, and contains recognition errors and garbled lines. Ignore lines that are "
+        "clearly garbage.\n"
+        "Write for someone who missed the meeting. Be specific (who, what, by when, numbers). Do not invent anything "
+        "that is not supported by the transcript; if something is unclear, leave it out. Use the glossary spelling for "
+        "names and terms.\n"
+        "Return three lists, each in Korean and in English (the English is a faithful translation of the Korean, same "
+        "items, same order):\n"
+        "- decisions: what was decided or agreed, including a plan or instruction that the group accepted without "
+        "objection (empty list if none). An idea that was still being debated is not a decision: put it in points, "
+        "worded as a proposal.\n"
+        "- actions: every task someone took on or was asked to do, as \"owner: task (deadline)\"\n"
+        "- points: the main topics and important facts, most important first\n"
+        "There are no speaker labels. Name a person as the owner or source only when the transcript itself names that "
+        f"person for it; when the speaker just says \"I\" / \"{_I_KO}\", write the owner as \"{_UNKNOWN_KO}\" (Korean) / "
+        "\"Speaker unknown\" (English). Never guess who is speaking.\n"
+        "Copy names, dates and numbers exactly as said. If a name or term is garbled, describe it generically instead "
+        "of guessing.\n"
+        "Write names in the Korean lists with the glossary's Korean spelling and in the English lists in Latin letters "
+        "only.\n"
+        "Keep it short but complete: at most 5 decisions, 7 actions, 7 points; one sentence each. Korean in plain "
+        "written style."
+    )
     lines = [str(line) for line in glossary_lines if str(line)]
     if lines:
         prompt += "\nGlossary (English = Korean). Entries marked [keep] stay in Latin letters:\n" + "\n".join(lines)
