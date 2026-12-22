@@ -16,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
+from .i18n import t
+
 log = logging.getLogger(__name__)
 
 
@@ -65,8 +67,10 @@ def find_input_device(name: str) -> dict:
     for d in devices:
         if target and target in _norm(d["name"]):
             return d
-    names = ", ".join(d["name"] for d in devices) or "(없음)"
-    raise DeviceNotFound(f"입력 기기 '{name}'를 찾을 수 없습니다. 현재 입력 기기: {names}")
+    names = ", ".join(d["name"] for d in devices) or t("(없음)", "(none)")
+    names_en = ", ".join(d["name"] for d in devices) or "(none)"
+    raise DeviceNotFound(t(f"입력 기기 '{name}'를 찾을 수 없습니다. 현재 입력 기기: {names}",
+                           f"Input device '{name}' was not found. Current input devices: {names_en}"))
 
 
 def build_mixer(channels: int, mix_cfg: dict):
@@ -169,7 +173,8 @@ class Recorder:
             self._set_active(False)
             dev = find_input_device(self.device_name)  # 기기 목록을 새로 읽는다 (이 순간엔 열린 스트림 없음)
             if int(dev["channels"]) != self.channels:
-                raise DeviceNotFound(f"채널 수가 바뀌었습니다 ({self.channels} → {dev['channels']})")
+                raise DeviceNotFound(t(f"채널 수가 바뀌었습니다 ({self.channels} → {dev['channels']})",
+                                       f"Channel count changed ({self.channels} → {dev['channels']})"))
             frames = int(gap * self.samplerate)
             if frames > 0:
                 self._q.put(np.zeros((frames, self.channels), dtype=np.float32))

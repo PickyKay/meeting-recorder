@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from .i18n import t
+
 # 마이크를 쓰는 프로세스의 번들 ID 앞부분 → 사람이 읽는 이름
 # 브라우저는 Google Meet(웹)을 쓰는 경우. Chrome은 오디오를 'com.google.Chrome.helper'에서 받는다.
 CALL_APPS: list[tuple[str, str]] = [
@@ -20,20 +22,27 @@ CALL_APPS: list[tuple[str, str]] = [
     ("org.mozilla.firefox", "Google Meet (Firefox)"),
     ("com.microsoft.teams", "Microsoft Teams"),
     ("us.zoom", "Zoom"),
-    ("com.tinyspeck.slackmacgap", "Slack 허들"),
+    ("com.tinyspeck.slackmacgap", "Slack 허들"),  # i18n: keep
     ("com.apple.FaceTime", "FaceTime"),
-    ("com.kakao.KakaoTalkMac", "카카오톡 통화"),
+    ("com.kakao.KakaoTalkMac", "카카오톡 통화"),  # i18n: keep
     ("com.cisco.webex", "Webex"),
 ]
 
-MODE_LABEL = {"online": "비대면", "inperson": "대면"}
+CALL_APP_NAME_EN = {"Slack 허들": "Slack Huddle", "카카오톡 통화": "KakaoTalk call"}  # i18n: keep
+
+MODE_LABEL = {"online": "비대면", "inperson": "대면"}  # i18n: keep
+MODE_LABEL_EN = {"online": "Online", "inperson": "In person"}
+
+
+def mode_label(mode: str) -> str:
+    return t(MODE_LABEL.get(mode, mode), MODE_LABEL_EN.get(mode, mode))
 
 
 def call_app_name(bundle: str) -> str | None:
     b = (bundle or "").lower()
     for prefix, name in CALL_APPS:
         if b.startswith(prefix.lower()):
-            return name
+            return t(name, CALL_APP_NAME_EN.get(name, name))
     return None
 
 
@@ -56,16 +65,21 @@ def detect(mic_users: list[dict] | None, own_pids: set[int] | None = None) -> tu
     """(미팅 형태, 이유 문장). mic_users: [{"pid", "bundle"}] (마이크를 쓰는 프로세스)."""
     apps = call_apps(mic_users, own_pids)
     if apps is None:
-        return "inperson", "화상회의 여부를 확인할 수 없어 대면으로 골랐어요"
+        return "inperson", t("화상회의 여부를 확인할 수 없어 대면으로 골랐어요",
+                             "Couldn't check for a video call, so In person was selected")
     if apps:
-        return "online", f"{', '.join(apps)}이(가) 마이크를 쓰고 있어 비대면으로 골랐어요"
-    return "inperson", "화상회의(Google Meet·Teams·Zoom)가 켜져 있지 않아 대면으로 골랐어요"
+        names = ", ".join(apps)
+        return "online", t(f"{names}이(가) 마이크를 쓰고 있어 비대면으로 골랐어요",
+                           f"{names} is using the microphone, so Online was selected")
+    return "inperson", t("화상회의(Google Meet·Teams·Zoom)가 켜져 있지 않아 대면으로 골랐어요",
+                         "No video call (Google Meet, Teams, or Zoom) is open, so In person was selected")
 
 
 def short_reason(mic_users: list[dict] | None, own_pids: set[int] | None = None) -> str:
     """콘솔에 짧게 보일 판단 근거: 'Google Meet (Chrome) 켜짐' / '화상회의 없음'."""
     apps = call_apps(mic_users, own_pids)
     if apps is None:
-        return "확인 불가"
+        return t("확인 불가", "Unavailable")
     short = list(dict.fromkeys(a.split(" (")[0] for a in apps))  # 'Google Meet (Chrome)' → 'Google Meet'
-    return f"{', '.join(short)} 켜짐" if short else "화상회의 없음"
+    names = ", ".join(short)
+    return t(f"{names} 켜짐", f"{names} open") if short else t("화상회의 없음", "No video call")

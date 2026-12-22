@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import proc
 from .config import SRC_DIR
+from .i18n import t
 from .osutil import IS_MAC, IS_WINDOWS
 
 log = logging.getLogger(__name__)
@@ -21,7 +22,12 @@ class TranscribeError(Exception):
     pass
 
 
-LANGUAGE_NAMES = {"ko": "한국어", "en": "영어", "ja": "일본어", "zh": "중국어"}
+LANGUAGE_NAMES = {"ko": "한국어", "en": "영어", "ja": "일본어", "zh": "중국어"}  # i18n: keep
+LANGUAGE_NAMES_EN = {"ko": "Korean", "en": "English", "ja": "Japanese", "zh": "Chinese"}
+
+
+def language_name(code: str) -> str:
+    return t(LANGUAGE_NAMES.get(code, code), LANGUAGE_NAMES_EN.get(code, code))
 
 
 def build_prompts(wcfg: dict, meeting_title: str = "") -> dict[str, str]:
@@ -29,7 +35,7 @@ def build_prompts(wcfg: dict, meeting_title: str = "") -> dict[str, str]:
     ko = (wcfg.get("initial_prompt") or "").strip()
     en = (wcfg.get("initial_prompt_en") or "").strip()
     if meeting_title:
-        ko = f"{ko} 미팅: {meeting_title}.".strip()
+        ko = f"{ko} 미팅: {meeting_title}.".strip()  # i18n: keep
         en = f"{en} Meeting: {meeting_title}.".strip()
     return {"ko": ko, "en": en}
 
@@ -87,7 +93,8 @@ def run_whisper(wav16k: Path, cfg: dict, meeting_title: str = "") -> tuple[list[
         cmd, kwargs = worker_command([str(wav16k), str(out_path), str(opts_path)])
         r = proc.run(cmd, **kwargs)  # 잠자기에 들어가면 멈출 수 있게
         if r.returncode != 0 or not out_path.exists():
-            raise TranscribeError(f"전사 실패 (code {r.returncode}): {r.stderr[-1500:]}")
+            raise TranscribeError(t(f"전사 실패 (code {r.returncode}): {r.stderr[-1500:]}",
+                                    f"Transcription failed (code {r.returncode}): {r.stderr[-1500:]}"))
         data = json.loads(out_path.read_text(encoding="utf-8"))
     det = data.get("detection") or {}
     log.info("전사 완료: 구간 %d개, 언어 %s%s", len(data["segments"]), data.get("language"),
@@ -130,5 +137,5 @@ def fmt_ts(sec: float) -> str:
 
 def segments_to_text(segments: list[dict]) -> str:
     if not segments:
-        return "(인식된 발화가 없습니다)"
+        return t("(인식된 발화가 없습니다)", "(No speech was recognized)")
     return "\n".join(f"[{fmt_ts(s['start'])}] {s['text']}" for s in segments)

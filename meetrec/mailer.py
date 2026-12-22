@@ -15,12 +15,17 @@ from pathlib import Path
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 
+from . import i18n
+from .i18n import t
+
 log = logging.getLogger(__name__)
 
 GROUP_HEADER = "X-Meeting-Recorder-Group"  # 받는 쪽 앱이 '미팅녹취/그룹' 라벨을 붙이는 표시
 
-_WEEKDAYS = "월화수목금토일"
-_RESPONSE_KO = {"accepted": "수락", "declined": "거절", "tentative": "미정", "needsAction": "응답 없음"}
+_WEEKDAYS = "월화수목금토일"  # i18n: keep
+_WEEKDAYS_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_RESPONSE_KO = {"accepted": "수락", "declined": "거절", "tentative": "미정", "needsAction": "응답 없음"}  # i18n: keep
+_RESPONSE_EN = {"accepted": "accepted", "declined": "declined", "tentative": "tentative", "needsAction": "no response"}
 
 
 def _dt(s: str | None) -> datetime | None:
@@ -30,24 +35,26 @@ def _dt(s: str | None) -> datetime | None:
 
 
 def _fmt_day(d: datetime) -> str:
-    return f"{d:%Y-%m-%d} ({_WEEKDAYS[d.weekday()]})"
+    return t(f"{d:%Y-%m-%d} ({_WEEKDAYS[d.weekday()]})", f"{d:%Y-%m-%d} ({_WEEKDAYS_EN[d.weekday()]})")
 
 
 def _fmt_dur(sec: float) -> str:
     sec = int(round(sec))
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
-    return f"{h}시간 {m}분 {s}초" if h else f"{m}분 {s}초"
+    return t(f"{h}시간 {m}분 {s}초" if h else f"{m}분 {s}초",
+             f"{h}h {m}m {s}s" if h else f"{m}m {s}s")
 
 
 def safe_filename(s: str, limit: int = 60) -> str:
     s = re.sub(r'[\\/:*?"<>|\n\r\t]+', " ", s).strip()
     s = re.sub(r"\s+", "_", s)
-    return s[:limit] or "미팅"
+    return s[:limit] or t("미팅", "Meeting")
 
 
 def subject_for(job: dict, part: int, total: int) -> str:
     date = _dt(job["recording"]["started_at"])
-    subject = f"[미팅녹취] {job['meeting']['title']} | {date:%Y-%m-%d}"
+    subject = t(f"[미팅녹취] {job['meeting']['title']} | {date:%Y-%m-%d}",
+                f"[Meeting Recorder] {job['meeting']['title']} | {date:%Y-%m-%d}")
     if total > 1:
         subject += f" ({part}/{total})"
     return subject
@@ -57,15 +64,18 @@ def meeting_info_text(job: dict, label_names: list[str]) -> str:
     m = job["meeting"]
     rec = job["recording"]
     rs, re_ = _dt(rec["started_at"]), _dt(rec.get("ended_at"))
-    lines = [f"미팅명: {m['title']}"]
+    lines = [t(f"미팅명: {m['title']}", f"Meeting: {m['title']}")]
     s, e = _dt(m.get("start")), _dt(m.get("end"))
     if s and e:
-        lines.append(f"일정: {_fmt_day(s)} {s:%H:%M}–{e:%H:%M}")
+        lines.append(t(f"일정: {_fmt_day(s)} {s:%H:%M}–{e:%H:%M}",
+                       f"Schedule: {_fmt_day(s)} {s:%H:%M}–{e:%H:%M}"))
     elif m.get("source") == "console":
-        lines.append("일정: 콘솔에서 만든 미팅 (캘린더 일정 없음)")
+        lines.append(t("일정: 콘솔에서 만든 미팅 (캘린더 일정 없음)",
+                       "Schedule: Meeting created in console (no calendar event)"))
     else:
-        lines.append("일정: 캘린더 일정 없음 (직접 입력)")
-    rec_line = f"녹음: {_fmt_day(rs)} {rs:%H:%M}"
+        lines.append(t("일정: 캘린더 일정 없음 (직접 입력)",
+                       "Schedule: No calendar event (entered manually)"))
+    rec_line = t(f"녹음: {_fmt_day(rs)} {rs:%H:%M}", f"Recording: {_fmt_day(rs)} {rs:%H:%M}")
     if re_:
         rec_line += f"–{re_:%H:%M}"
     rec_line += f" ({_fmt_dur(rec.get('duration_sec', 0))})"
@@ -73,40 +83,48 @@ def meeting_info_text(job: dict, label_names: list[str]) -> str:
 
     org = m.get("organizer") or {}
     if org.get("email"):
-        lines.append(f"주최자: {org.get('name') or org['email']} <{org['email']}>")
+        value = f"{org.get('name') or org['email']} <{org['email']}>"
+        lines.append(t(f"주최자: {value}", f"Organizer: {value}"))
     attendees = m.get("attendees") or []
     if attendees:
-        lines.append(f"참석자 ({len(attendees)}명):")
+        lines.append(t(f"참석자 ({len(attendees)}명):", f"Attendees ({len(attendees)}):"))
         for a in attendees:
             name = a.get("name") or a["email"].split("@")[0]
-            resp = _RESPONSE_KO.get(a.get("response", ""), a.get("response", ""))
+            response = a.get("response", "")
+            resp = t(_RESPONSE_KO.get(response, response), _RESPONSE_EN.get(response, response))
             lines.append(f"  - {name} <{a['email']}>" + (f" ({resp})" if resp else ""))
     if m.get("location"):
-        lines.append(f"장소: {m['location']}")
+        lines.append(t(f"장소: {m['location']}", f"Location: {m['location']}"))
     if m.get("conference"):
-        lines.append(f"화상회의: {m['conference']}")
+        lines.append(t(f"화상회의: {m['conference']}", f"Video call: {m['conference']}"))
     if m.get("html_link"):
-        lines.append(f"캘린더: {m['html_link']}")
+        lines.append(t(f"캘린더: {m['html_link']}", f"Calendar: {m['html_link']}"))
     if label_names:
-        lines.append(f"라벨: {', '.join(label_names)}")
+        joined = ", ".join(label_names)
+        lines.append(t(f"라벨: {joined}", f"Label: {joined}"))
     tr = job.get("transcript") or {}
     if tr.get("language"):
-        from .transcribe import LANGUAGE_NAMES
+        from .transcribe import language_name
 
-        name = LANGUAGE_NAMES.get(tr["language"], tr["language"])
-        lines.append(f"전사 언어: {name}" + (" (자동 판별)" if tr.get("auto") else ""))
+        name = language_name(tr["language"])
+        lines.append(t(f"전사 언어: {name}" + (" (자동 판별)" if tr.get("auto") else ""),
+                       f"Transcription language: {name}" + (" (auto-detected)" if tr.get("auto") else "")))
 
     check = rec.get("audio_check") or {}
     warnings = []
     online = rec.get("mode", "online") == "online"  # 대면 미팅이면 맥에서 나는 소리가 없는 게 정상
     if online and check.get("system_channels") and check.get("system_peak", 1) < 1e-4:
         if rec.get("capture") == "tap":
-            warnings.append("화상회의 상대방 소리가 녹음되지 않았습니다. 시스템 설정 → 개인정보 보호 및 보안 → "
-                            "'화면 및 시스템 오디오 녹음'에서 '미팅 녹취'가 켜져 있는지 확인해 주세요.")
+            warnings.append(t("화상회의 상대방 소리가 녹음되지 않았습니다. 시스템 설정 → 개인정보 보호 및 보안 → "
+                              "'화면 및 시스템 오디오 녹음'에서 '미팅 녹취'가 켜져 있는지 확인해 주세요.",
+                              "The other participants' audio was not recorded. In System Settings → Privacy & Security → "
+                              f"Screen & System Audio Recording, check that {i18n.app_name()} is enabled."))
         else:
-            warnings.append("시스템 소리(상대방 음성)가 녹음되지 않았습니다. 출력 기기가 다중 출력 기기였는지 확인해 주세요.")
+            warnings.append(t("시스템 소리(상대방 음성)가 녹음되지 않았습니다. 출력 기기가 다중 출력 기기였는지 확인해 주세요.",
+                              "System audio (other participants) was not recorded. Check that the output device was the multi-output device."))
     if check.get("mic_channels") and check.get("mic_peak", 1) < 1e-4:
-        warnings.append("마이크 소리가 녹음되지 않았습니다. 통합 기기의 마이크 설정을 확인해 주세요.")
+        warnings.append(t("마이크 소리가 녹음되지 않았습니다. 통합 기기의 마이크 설정을 확인해 주세요.",
+                          "Microphone audio was not recorded. Check the aggregate device's microphone settings."))
     if warnings:
         lines.append("")
         lines += [f"⚠️ {w}" for w in warnings]
@@ -146,15 +164,20 @@ def build_message(
     if part == 1:
         body = f"{info}\n\n"
         if total > 1:
-            body += f"※ 오디오가 커서 {total}통으로 나눠 보냅니다. 이 메일은 1/{total}입니다.\n\n"
-        body += "──────────── 전사문 ────────────\n\n"
+            body += t(f"※ 오디오가 커서 {total}통으로 나눠 보냅니다. 이 메일은 1/{total}입니다.\n\n",
+                      f"※ The recording is split across {total} emails because it is large. This is email 1/{total}.\n\n")
+        body += t("──────────── 전사문 ────────────\n\n",
+                  "──────────── Transcript ────────────\n\n")
         body += transcript_text
     else:
-        body = (
+        body = t(
             f"{job['meeting']['title']} 녹음 파일 {part}/{total}입니다.\n"
-            f"일정 정보와 전사문은 1/{total} 메일에 있습니다.\n\n{info}"
+            f"일정 정보와 전사문은 1/{total} 메일에 있습니다.\n\n{info}",
+            f"Recording for {job['meeting']['title']}, part {part}/{total}.\n"
+            f"Schedule information and transcript are in email 1/{total}.\n\n{info}",
         )
-    body += f"\n\n--\n자동 발송: 미팅 녹취 앱 ({token})\n"
+    body += t(f"\n\n--\n자동 발송: 미팅 녹취 앱 ({token})\n",
+              f"\n\n--\nSent automatically by Meeting Recorder ({token})\n")
     msg.set_content(body, charset="utf-8")
 
     if audio_path is not None:  # 녹음 파일을 보관하지 않으면(기본) 전사문만 첨부
@@ -255,7 +278,8 @@ def label_received(service, root: str, days: int = 30, limit: int = 50) -> int:
 
     보낸 쪽 앱은 자기 메일함에만 라벨을 붙일 수 있어서, 받는 쪽 앱이 자기 메일함을 정리한다.
     자동 발송 표시(MRJOB)가 있는 메일만 본다. 붙인 메일 수를 돌려준다."""
-    q = f'"MRJOB" subject:"[미팅녹취]" -in:sent -label:{root.replace(" ", "-")} newer_than:{days}d'
+    q = (f'"MRJOB" {{subject:"[미팅녹취]" subject:"[Meeting Recorder]"}} '  # i18n: keep
+         f'-in:sent -label:{root.replace(" ", "-")} newer_than:{days}d')
     res = _execute(service.users().messages().list(userId="me", q=q, maxResults=limit))
     ids = [m["id"] for m in res.get("messages") or []]
     done = 0

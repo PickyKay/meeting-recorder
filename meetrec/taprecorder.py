@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from . import audiodev
+from .i18n import t
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +66,8 @@ class TapRecorder:
     def _spawn(self) -> None:
         b = audiodev.binary()
         if b is None:
-            raise RuntimeError("오디오 도우미(meetrec-audiodev)가 설치되지 않았습니다. 설치 스크립트를 다시 실행해 주세요.")
+            raise RuntimeError(t("오디오 도우미(meetrec-audiodev)가 설치되지 않았습니다. 설치 스크립트를 다시 실행해 주세요.",
+                                 "Audio helper (meetrec-audiodev) is not installed. Run the install script again."))
         args = [
             str(b), "record", "--out", str(self.out_path), "--mic", self.mic_uid,
             "--sys-gain", str(float(self.mix_cfg.get("system_gain", 1.0))),
@@ -81,7 +83,8 @@ class TapRecorder:
         self._reader.start()
         if not self._started.wait(timeout=10):
             self._kill()
-            raise RuntimeError(self._error or "녹음 도우미가 시작되지 않았습니다.")
+            raise RuntimeError(self._error or t("녹음 도우미가 시작되지 않았습니다.",
+                                                "Recording helper did not start."))
         if self._error:
             raise RuntimeError(self._error)
 
@@ -92,7 +95,7 @@ class TapRecorder:
             except json.JSONDecodeError:
                 continue
             if "error" in ev:
-                self._error = ev["error"]
+                self._error = audiodev.error_message(ev["error"], ev.get("code", "failed"))
                 self._started.set()
                 continue
             if ev.get("sr"):

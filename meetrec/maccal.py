@@ -10,6 +10,8 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 
+from .i18n import t
+
 log = logging.getLogger(__name__)
 
 STATUS = {0: "not_determined", 1: "restricted", 2: "denied", 3: "authorized", 4: "write_only"}
@@ -92,7 +94,7 @@ def to_meeting(ev) -> dict | None:
         "source": "calendar",
         "event_id": str(ev.eventIdentifier() or ev.calendarItemIdentifier()),
         "calendar_id": "mac",
-        "title": (str(ev.title() or "").strip() or "(제목 없음)"),
+        "title": (str(ev.title() or "").strip() or t("(제목 없음)", "(No title)")),
         "start": _dt(ev.startDate()).isoformat(),
         "end": _dt(ev.endDate()).isoformat(),
         "attendees": attendees,

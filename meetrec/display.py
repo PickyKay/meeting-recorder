@@ -5,15 +5,17 @@ from __future__ import annotations
 import math
 from datetime import datetime
 
+from . import i18n
+
 
 def short_when(t: datetime, now: datetime | None = None) -> str:
     """최근 작업 시간: '오늘 09:32' / '어제 20:10' / '12/05 14:00'."""
     now = now or datetime.now().astimezone()
     days = (now.date() - t.date()).days
     if days == 0:
-        return f"오늘 {t:%H:%M}"
+        return i18n.t(f"오늘 {t:%H:%M}", f"Today {t:%H:%M}")
     if days == 1:
-        return f"어제 {t:%H:%M}"
+        return i18n.t(f"어제 {t:%H:%M}", f"Yesterday {t:%H:%M}")
     return f"{t:%m/%d %H:%M}"
 
 

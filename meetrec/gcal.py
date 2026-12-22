@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from .google_auth import calendar_service
+from .i18n import t
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ def _to_meeting(ev: dict, calendar_id: str) -> dict:
         "source": "calendar",
         "event_id": ev.get("id"),
         "calendar_id": calendar_id,
-        "title": (ev.get("summary") or "(제목 없음)").strip(),
+        "title": (ev.get("summary") or t("(제목 없음)", "(No title)")).strip(),
         "start": ev["start"]["dateTime"],
         "end": ev["end"]["dateTime"],
         "attendees": attendees,
@@ -119,7 +120,7 @@ def manual_meeting(title: str) -> dict:
         "source": "manual",
         "event_id": None,
         "calendar_id": None,
-        "title": title.strip() or "미팅",
+        "title": title.strip() or t("미팅", "Meeting"),
         "start": None,
         "end": None,
         "attendees": [],

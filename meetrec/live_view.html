@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="__UI_LANG__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -49,8 +49,22 @@
   <script>
   (() => {
     "use strict";
+    const UI_LANG = "__UI_LANG__" === "en" ? "en" : "ko";
+    const T = (ko, en) => UI_LANG === "en" ? en : ko;
     const $ = (selector) => document.querySelector(selector);
     const history = $("#history");
+    document.documentElement.lang = UI_LANG;
+    document.title = T("실시간 번역 · Live translation", "Live translation");
+    document.querySelector("header").setAttribute("aria-label", T("보기 설정", "View settings"));
+    $("[data-mode='ko']").textContent = T("한", "KO");
+    $("[data-mode='all']").textContent = T("전체", "All");
+    $("#source").textContent = T("원문", "Source");
+    $("#smaller").setAttribute("aria-label", T("글자 작게", "Smaller text"));
+    $("#larger").setAttribute("aria-label", T("글자 크게", "Larger text"));
+    $("#speech").setAttribute("aria-label", T("번역 읽기", "Read translation"));
+    $("#ended").textContent = T("미팅이 끝났어요 · The meeting has ended", "The meeting has ended");
+    $("#listening").textContent = T("● 듣는 중", "● Listening");
+    $("#latest").textContent = T("↓ 최신", "↓ Latest");
     let saved = {};
     try { saved = JSON.parse(localStorage.getItem("meetrec-live") || "{}"); } catch (_) {}
     let mode = saved.mode || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
@@ -119,7 +133,7 @@
       translation.className = "text translation hidden";
       const failure = document.createElement("span");
       failure.className = "failure hidden";
-      failure.textContent = "(번역 실패)";
+      failure.textContent = T("(번역 실패)", "(translation failed)");
       node.append(original, translation, failure);
       history.appendChild(node);
       const item = {data, node, original, translation, failure, translationText: "", translationLang: "", failed: false};

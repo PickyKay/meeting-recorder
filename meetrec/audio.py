@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from . import proc
+from .i18n import t
 from .osutil import IS_MAC
 
 log = logging.getLogger(__name__)
@@ -39,7 +40,8 @@ FFmpegError = AudioError  # 예전 이름 (호환)
 def _run(args: list[str]) -> None:
     r = proc.run(args)  # 잠자기에 들어가면 멈출 수 있게
     if r.returncode != 0:
-        raise AudioError(f"오디오 변환 실패: {' '.join(args[:4])}...\n{(r.stderr or r.stdout)[-1500:]}")
+        detail = f"{' '.join(args[:4])}...\n{(r.stderr or r.stdout)[-1500:]}"
+        raise AudioError(t(f"오디오 변환 실패: {detail}", f"Audio conversion failed: {detail}"))
 
 
 def _bitrate_bps(bitrate: str) -> int:
@@ -140,7 +142,7 @@ def duration_sec(path: Path) -> float:
     r = subprocess.run([AFINFO, str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     m = re.search(r"estimated duration:\s*([\d.]+)", r.stdout)
     if r.returncode != 0 or not m:
-        raise AudioError(f"길이를 알 수 없습니다: {path}")
+        raise AudioError(t(f"길이를 알 수 없습니다: {path}", f"Could not determine duration: {path}"))
     return float(m.group(1))
 
 
@@ -184,7 +186,8 @@ def split_by_size(src: Path, max_bytes: int, out_dir: Path, stem: str) -> list[P
             for p in parts:
                 p.unlink(missing_ok=True)
             n += 1
-        raise AudioError("오디오를 첨부 한도 이하로 나누지 못했습니다")
+        raise AudioError(t("오디오를 첨부 한도 이하로 나누지 못했습니다",
+                           "Could not split the recording below the attachment limit"))
     finally:
         decoded.unlink(missing_ok=True)
 

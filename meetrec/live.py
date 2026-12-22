@@ -17,6 +17,8 @@ from typing import Callable, NamedTuple
 
 import numpy as np
 
+from . import i18n
+
 
 class Resampler:
     """모노 int16 PCM을 16 kHz float32로 스트리밍 변환한다."""
@@ -222,12 +224,12 @@ class Segmenter:
 
 
 _KO_CONNECTIVE_ENDINGS = (
-    "고", "는데", "은데", "인데", "던데", "서", "면", "지만", "니까", "거나", "며",
-    "면서", "려고", "도록", "다가", "든지", "자마자",
+    "고", "는데", "은데", "인데", "던데", "서", "면", "지만", "니까", "거나", "며",  # i18n: keep
+    "면서", "려고", "도록", "다가", "든지", "자마자",  # i18n: keep
 )
 _KO_CONJUNCTIONS = {
-    "그리고", "그래서", "그런데", "근데", "그러면", "그럼", "또", "및", "혹은", "또는",
-    "아니면", "왜냐하면",
+    "그리고", "그래서", "그런데", "근데", "그러면", "그럼", "또", "및", "혹은", "또는",  # i18n: keep
+    "아니면", "왜냐하면",  # i18n: keep
 }
 _EN_UNFINISHED_WORDS = {
     "and", "but", "or", "so", "because", "if", "when", "while", "that", "which", "who",
@@ -246,7 +248,7 @@ def _unfinished(text: str, lang: str) -> bool:
         return True
     word = text.split()[-1].strip("\"'“”‘’()[]{}")
     if lang == "ko":
-        if word.endswith(("요", "다", "죠", "까", "네", "야", "지")):
+        if word.endswith(("요", "다", "죠", "까", "네", "야", "지")):  # i18n: keep
             return False
         return word in _KO_CONJUNCTIONS or word.endswith(_KO_CONNECTIVE_ENDINGS)
     if lang == "en":
@@ -379,8 +381,8 @@ def hy_prompt(text: str, target_lang: str, refs: list[tuple[str, str]]) -> str:
     if target_lang == "en":
         instruction = "Translate the following text into English. "
     else:
-        instruction = ("Translate the following text into Korean, using polite speech "
-                       "(존댓말, ~요/~습니다). ")
+        instruction = ("Translate the following text into Korean, using polite speech "  # i18n: keep
+                       "(존댓말, ~요/~습니다). ")  # i18n: keep
     return (reference + instruction
             + "Note that you should only output the translated result without any additional explanation:\n" + text)
 
@@ -444,6 +446,7 @@ class LiveSession:
         self.meeting_title = meeting_title
         self.on_change = on_change
         self.token = secrets.token_urlsafe(9)
+        self.ui_lang = i18n.lang()
         try:
             start_byte = self.pcm_path.stat().st_size
         except OSError:
@@ -463,6 +466,7 @@ class LiveSession:
             "samplerate": samplerate,
             "start_byte": start_byte,
             "token": self.token,
+            "ui_lang": self.ui_lang,
             "port": 0,
             "model": whisper.get("model", "mlx-community/whisper-large-v3-turbo"),
             "languages": whisper.get("languages") or ["ko", "en"],
@@ -486,6 +490,9 @@ class LiveSession:
             "share": {"on": False, "pending": False, "url": "", "qr": "", "error": ""},
             "stats": {},
         }
+
+    def _t(self, ko: str, en: str) -> str:
+        return en if self.ui_lang == "en" else ko
 
     def start(self) -> None:
         """worker를 시작한다."""
@@ -558,7 +565,8 @@ class LiveSession:
         with self._lock:
             if self._data["state"] != "error" and return_code and not self._stopping:
                 self._data["state"] = "error"
-                self._data["error"] = f"실시간 전사가 종료됐어요 (code {return_code})"
+                self._data["error"] = self._t(f"실시간 전사가 종료됐어요 (code {return_code})",  # i18n: keep
+                                                  f"Live transcription stopped (code {return_code})")
             elif self._stopping or return_code == 0:
                 self._data["state"] = "stopped"
         if self._stderr:
@@ -590,7 +598,7 @@ class LiveSession:
             with self._lock:
                 self._data["share"] = {
                     "on": False, "pending": False, "url": "", "qr": "",
-                    "error": "와이파이에 연결돼 있지 않아요",
+                    "error": self._t("와이파이에 연결돼 있지 않아요", "Not connected to Wi-Fi"),  # i18n: keep
                 }
             self._changed()
             return

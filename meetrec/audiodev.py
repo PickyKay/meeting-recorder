@@ -13,10 +13,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 
 from meetrec.config import AUDIODEV_BIN, BUNDLE_RESOURCES, SRC_DIR
+from meetrec.i18n import t
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +30,47 @@ class AudioDevError(Exception):
     def __init__(self, message: str, code: str = "failed"):
         super().__init__(message)
         self.code = code
+
+
+_ERROR_EN = {
+    "no_blackhole": "BlackHole is not installed. Run 'brew install blackhole-2ch' in Terminal.",
+    "no_mic": "Microphone was not found.",
+    "no_output": "Output device was not found.",
+    "no_input": "Input device was not found.",
+    "tap_failed": "Could not create the system audio tap.",
+    "agg_failed": "Could not create the aggregate recording device.",
+    "unsupported": "This feature is not supported on this version of macOS.",
+    "no_volume": "Volume cannot be changed for this device.",
+    "usage": "The audio device helper received an invalid command.",
+}
+
+
+def error_message(message: str, code: str) -> str:
+    if code not in _ERROR_EN:
+        return message
+    name_match = re.search(r"'([^']+)'", message)
+    name = name_match.group(1) if name_match else ""
+    status_match = re.search(r"OSStatus\s+(-?\d+)", message)
+    status = f" (OSStatus {status_match.group(1)})" if status_match else ""
+    if code == "no_mic":
+        english = f"Microphone '{name}' was not found." if name else "No usable microphone was found."
+    elif code == "no_output":
+        english = f"Output device '{name}' was not found." if name else "No usable output device was found."
+    elif code == "no_input":
+        english = f"Input device '{name}' was not found." if name else _ERROR_EN[code]
+    elif code == "no_volume" and name:
+        english = f"Volume cannot be changed for '{name}'."
+    elif code == "tap_failed":
+        english = _ERROR_EN[code].rstrip(".") + status + "."
+    elif code == "agg_failed":
+        english = _ERROR_EN[code].rstrip(".") + status + "."
+    elif code == "unsupported" and message.startswith("BlackHole 없는 녹음"):  # i18n: keep
+        english = "Recording without BlackHole requires macOS 14.2 or later."
+    elif code == "unsupported" and "마이크 사용 앱" in message:  # i18n: keep
+        english = "Apps using the microphone cannot be checked on this version of macOS."
+    else:
+        english = _ERROR_EN[code]
+    return t(message, english)
 
 
 def binary() -> Path | None:
@@ -49,21 +92,25 @@ def available() -> bool:
 def _run(*args: str, timeout: float = 20):
     b = binary()
     if b is None:
-        raise AudioDevError("오디오 도우미(meetrec-audiodev)가 설치되지 않았습니다. ./install.sh를 다시 실행해 주세요.", "missing")
+        raise AudioDevError(t("오디오 도우미(meetrec-audiodev)가 설치되지 않았습니다. ./install.sh를 다시 실행해 주세요.",
+                              "Audio helper (meetrec-audiodev) is not installed. Run ./install.sh again."), "missing")
     try:
         r = subprocess.run([str(b), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise AudioDevError("오디오 도우미가 응답하지 않습니다.", "timeout") from None
+        raise AudioDevError(t("오디오 도우미가 응답하지 않습니다.", "Audio helper is not responding."), "timeout") from None
     lines = r.stdout.strip().splitlines()
     try:
         data = json.loads(lines[-1]) if lines else None
     except json.JSONDecodeError:
         data = None
     if data is None:
-        raise AudioDevError(f"오디오 도우미 오류: {(r.stderr or r.stdout).strip()[-300:]}")
+        detail = (r.stderr or r.stdout).strip()[-300:]
+        raise AudioDevError(t(f"오디오 도우미 오류: {detail}", f"Audio helper error: {detail}"))
     if r.returncode != 0 or (isinstance(data, dict) and "error" in data):
         err = data if isinstance(data, dict) else {}
-        raise AudioDevError(err.get("error", "알 수 없는 오류"), err.get("code", "failed"))
+        code = err.get("code", "failed")
+        message = err.get("error") or t("알 수 없는 오류", "Unknown error")
+        raise AudioDevError(error_message(message, code), code)
     return data
 
 

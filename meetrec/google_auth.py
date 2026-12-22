@@ -13,6 +13,7 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
 from .config import CREDENTIALS_PATH, TOKEN_PATH
+from .i18n import t
 
 log = logging.getLogger(__name__)
 
@@ -65,19 +66,21 @@ def get_credentials(interactive: bool = False) -> Credentials:
                 log.warning("토큰 갱신 실패, 재승인 필요")
                 creds = None
         if not interactive:
-            raise AuthRequired("Google 계정 연결이 필요합니다")
+            raise AuthRequired(t("Google 계정 연결이 필요합니다", "Connect a Google account"))
         if not CREDENTIALS_PATH.exists():
-            raise AuthRequired(f"OAuth 클라이언트 파일이 없습니다: {CREDENTIALS_PATH}")
+            raise AuthRequired(t(f"OAuth 클라이언트 파일이 없습니다: {CREDENTIALS_PATH}",
+                                 f"OAuth client file is missing: {CREDENTIALS_PATH}"))
         flow = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS_PATH), SCOPES)
         creds = flow.run_local_server(
             port=0,
             open_browser=True,
             timeout_seconds=600,
             authorization_prompt_message="",
-            success_message="연결이 완료되었습니다. 이 창을 닫아도 됩니다.",
+            success_message=t("연결이 완료되었습니다. 이 창을 닫아도 됩니다.",
+                              "Connection complete. You can close this window."),
         )
         if not creds:
-            raise AuthRequired("승인이 완료되지 않았습니다")
+            raise AuthRequired(t("승인이 완료되지 않았습니다", "Authorization was not completed"))
         _save(creds)
         return creds
 

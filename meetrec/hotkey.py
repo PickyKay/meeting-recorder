@@ -10,6 +10,8 @@ import ctypes
 import logging
 from typing import Callable
 
+from .i18n import t
+
 log = logging.getLogger(__name__)
 
 _MODIFIERS = {
@@ -50,15 +52,18 @@ def parse(spec: str) -> tuple[int, int, str]:
     """'ctrl+alt+cmd+r' → (keycode, modifiers, '⌃⌥⌘R')"""
     tokens = [t.strip().lower() for t in spec.replace("-", "+").split("+") if t.strip()]
     mods, key = 0, None
-    for t in tokens:
-        if t in _MODIFIERS:
-            mods |= _MODIFIERS[t]
-        elif t in _KEYCODES:
-            key = t
+    for token in tokens:
+        if token in _MODIFIERS:
+            mods |= _MODIFIERS[token]
+        elif token in _KEYCODES:
+            key = token
         else:
-            raise ValueError(f"알 수 없는 키: {t}")
+            raise ValueError(t(f"알 수 없는 키: {token}", f"Unknown key: {token}"))
     if key is None or mods == 0:
-        raise ValueError("단축키는 수정키(ctrl/alt/cmd/shift) 하나 이상과 일반 키 하나가 필요합니다")
+        raise ValueError(t(
+            "단축키는 수정키(ctrl/alt/cmd/shift) 하나 이상과 일반 키 하나가 필요합니다",
+            "The shortcut needs at least one modifier (ctrl/alt/cmd/shift) and one regular key.",
+        ))
     label = "".join(sym for bit, sym in _MOD_SYMBOL if mods & bit) + key.upper()
     return _KEYCODES[key], mods, label
 
@@ -97,9 +102,12 @@ class GlobalHotKey:
         spec = _EventTypeSpec(_fourcc("keyb"), 5)  # kEventClassKeyboard, kEventHotKeyPressed
         err = carbon.InstallEventHandler(target, self._cfunc, 1, ctypes.byref(spec), None, ctypes.byref(self._handler_ref))
         if err != 0:
-            raise OSError(f"InstallEventHandler 실패 ({err})")
+            raise OSError(t(f"InstallEventHandler 실패 ({err})", f"InstallEventHandler failed ({err})"))
         hk_id = _EventHotKeyID(_fourcc("MRec"), 1)
         err = carbon.RegisterEventHotKey(self.keycode, self.mods, hk_id, target, 0, ctypes.byref(self._ref))
         if err != 0:
-            raise OSError(f"단축키 등록 실패 ({err}) — 다른 앱이 같은 조합을 쓰고 있을 수 있습니다")
+            raise OSError(t(
+                f"단축키 등록 실패 ({err}) — 다른 앱이 같은 조합을 쓰고 있을 수 있습니다",
+                f"Could not register shortcut ({err}) — another app may be using it.",
+            ))
         log.info("전역 단축키 등록: %s", self.label)

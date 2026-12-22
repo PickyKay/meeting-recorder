@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, TextIO
 
+from . import i18n
+
 log = logging.getLogger(__name__)
 _CLOSE = object()
 
@@ -318,7 +320,7 @@ class WhisperEngine:
         base = (self.opts.get("prompts") or {}).get(language, "").strip()
         hint_sentence = ""
         if hint:
-            prefix = "참석자와 용어" if language == "ko" else "People and terms"
+            prefix = "참석자와 용어" if language == "ko" else "People and terms"  # i18n: keep
             hint_sentence = f"{prefix}: {hint}."
         prompt = " ".join(value for value in (hint_sentence, base) if value) or None
         self._prompt_cache[key] = (term_rows, prompt)
@@ -357,10 +359,12 @@ class WhisperEngine:
             language=language, task="transcribe",
         )
         prompt_tokens = tokenizer.encode(" " + prompt.strip()) if prompt else None
+        audio_seconds = len(audio) / 16000
+        sample_len = min(224, int(audio_seconds * 12) + 24)
         decode_started = time.perf_counter()
         results = decoding.decode(model, features, decoding.DecodingOptions(
             language=language, prompt=prompt_tokens, temperature=0.0,
-            without_timestamps=True, fp16=True,
+            without_timestamps=True, fp16=True, sample_len=sample_len,
         ))
         result = results[0]
         decode_ms = (time.perf_counter() - decode_started) * 1000
@@ -369,7 +373,7 @@ class WhisperEngine:
             "no_speech_prob": result.no_speech_prob,
             "avg_logprob": result.avg_logprob,
             "start": 0.0,
-            "end": len(audio) / 16000,
+            "end": audio_seconds,
         }
         cleaned = clean_segments([segment], self.opts.get("drop_phrases") or [])
         text = " ".join(segment["text"].strip() for segment in cleaned if segment.get("text")).strip()
@@ -378,9 +382,9 @@ class WhisperEngine:
         if is_prompt_echo(text, prompt):
             text = ""
         text = terms.fix(text, term_rows, language)
-        log.info("live whisper audio_sec=%.2f encode_ms=%d detect_ms=%d decode_ms=%d "
+        log.info("live whisper audio_sec=%.2f sample_len=%d encode_ms=%d detect_ms=%d decode_ms=%d "
                  "lang=%s chars=%d no_speech=%.3f avg_logprob=%.3f",
-                 len(audio) / 16000, round(encode_ms), round(detect_ms), round(decode_ms),
+                 audio_seconds, sample_len, round(encode_ms), round(detect_ms), round(decode_ms),
                  language, len(text), result.no_speech_prob, result.avg_logprob)
         return language, text
 
@@ -406,7 +410,8 @@ class LlamaTranslator:
             binary = "/opt/homebrew/bin/llama-server"
         if not model or not binary:
             self.state = "off"
-            self.detail = "번역 모델 없음" if not model else "llama-server 없음"
+            self.detail = i18n.t("번역 모델 없음", "Translation model not found") if not model else i18n.t(
+                "llama-server 없음", "llama-server not found")
             self._done.set()
             self.status.send("translator", state="off", detail=self.detail)
             return "off"
@@ -427,7 +432,8 @@ class LlamaTranslator:
             deadline = time.monotonic() + 60
             while not self.stop_event.is_set() and time.monotonic() < deadline:
                 if self.process.poll() is not None:
-                    raise RuntimeError(f"llama-server 종료 (code {self.process.returncode})")
+                    raise RuntimeError(i18n.t(f"llama-server 종료 (code {self.process.returncode})",
+                                               f"llama-server stopped (code {self.process.returncode})"))
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1):
                         self.state = "ready"
@@ -437,7 +443,7 @@ class LlamaTranslator:
                 except (urllib.error.URLError, TimeoutError, OSError):
                     time.sleep(0.2)
             if not self.stop_event.is_set():
-                raise TimeoutError("llama-server 준비 시간 초과")
+                raise TimeoutError(i18n.t("llama-server 준비 시간 초과", "llama-server startup timed out"))
         except Exception as exc:
             self.state = "error"
             self.detail = str(exc)
@@ -488,6 +494,11 @@ def _read_page() -> bytes:
     return Path(__file__).with_name("live_view.html").read_bytes()
 
 
+def localized_page(page: bytes, ui_lang: str | None) -> bytes:
+    code = ui_lang if ui_lang in i18n.LANGS else "ko"
+    return page.replace(b"__UI_LANG__", code.encode("ascii"))
+
+
 def run(opts: dict, *, transcribe_chunk: Callable | None = None,
         translate_text: Callable | None = None, stdin: TextIO | None = None,
         stdout: TextIO | None = None, page: bytes | None = None) -> int:
@@ -497,12 +508,14 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
     from . import terms
     from .live import Resampler, Segmenter, SentenceAssembler, valid_translation
 
+    i18n.use(opts.get("ui_lang"))
     stdin = stdin if stdin is not None else sys.stdin
     stdout = stdout if stdout is not None else sys.stdout
     stop_event = threading.Event()
     status = StatusWriter(stdout, on_broken=stop_event.set)
     hub = EventHub()
-    server = LiveHTTPServer(opts["token"], page if page is not None else _read_page(), hub, int(opts.get("port") or 0))
+    page_content = localized_page(page if page is not None else _read_page(), opts.get("ui_lang"))
+    server = LiveHTTPServer(opts["token"], page_content, hub, int(opts.get("port") or 0))
     jsonl = JsonlWriter(opts.get("out_jsonl"))
     chunks: queue.Queue = queue.Queue()
     translations: queue.Queue = queue.Queue()
@@ -574,7 +587,7 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
                 language, text = transcribe_chunk(audio, opts)
             except Exception:
                 log.exception("실시간 전사 실패")
-                status.send("error", message="실시간 전사에 실패했어요")
+                status.send("error", message=i18n.t("실시간 전사에 실패했어요", "Live transcription failed"))
                 continue
             last_language = language
             with counters_lock:
@@ -623,7 +636,7 @@ def run(opts: dict, *, transcribe_chunk: Callable | None = None,
             try:
                 command = json.loads(line)
             except (json.JSONDecodeError, TypeError):
-                status.send("error", message="제어 명령이 올바르지 않아요")
+                status.send("error", message=i18n.t("제어 명령이 올바르지 않아요", "Invalid control command"))
                 continue
             if command.get("cmd") == "stop":
                 stop_event.set()

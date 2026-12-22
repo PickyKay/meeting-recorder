@@ -26,6 +26,8 @@ from AppKit import (
 from Foundation import NSURL, NSObject
 from WebKit import WKUserContentController, WKWebView, WKWebViewConfiguration
 
+from . import i18n
+
 log = logging.getLogger(__name__)
 
 HTML_PATH = Path(__file__).with_name("console.html")
@@ -61,7 +63,7 @@ class ConsoleWindow:
         self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, 560, 640), style, NSBackingStoreBuffered, False
         )
-        self.window.setTitle_("미팅 녹취")
+        self.window.setTitle_(i18n.app_name())
         self.window.setReleasedWhenClosed_(False)  # 닫으면 숨기기만
         self.window.setMinSize_(NSMakeSize(440, 420))
         self.window.setFrameAutosaveName_("MeetingRecorderConsole2")  # 간결한 화면(2026-12)부터 새 크기로 시작
@@ -99,6 +101,9 @@ class ConsoleWindow:
     def show(self) -> None:
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
+
+    def set_title(self, text: str) -> None:
+        self.window.setTitle_(text)
 
     def is_visible(self) -> bool:
         return bool(self.window.isVisible())

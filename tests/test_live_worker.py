@@ -285,7 +285,8 @@ def test_whisper_drops_prompt_echo_and_logs_timing(monkeypatch, caplog):
     assert seen["prompt_text"] == " Base sentence about the weekly meeting."
     assert seen["options"].prompt == [7, 8]
     assert seen["options"].without_timestamps is True
-    assert any("audio_sec=1.00" in record.message and "encode_ms=" in record.message
+    assert seen["options"].sample_len == 36
+    assert any("audio_sec=1.00" in record.message and "sample_len=36" in record.message and "encode_ms=" in record.message
                and "decode_ms=" in record.message and "no_speech=0.100" in record.message
                and "avg_logprob=-0.200" in record.message and "lang=en" in record.message
                for record in caplog.records)

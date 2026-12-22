@@ -19,9 +19,10 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import CREDENTIALS_PATH, TOKEN_PATH
+from .i18n import t
 from .osutil import documents_dir
 
-DEFAULT_DIR = "~/Documents/미팅녹취"
+DEFAULT_DIR = "~/Documents/미팅녹취"  # i18n: keep
 
 
 def google_connected() -> bool:
@@ -49,13 +50,14 @@ def output_dir(cfg: dict) -> Path:
 def _safe(name: str, limit: int = 60) -> str:
     bad = '\\/:*?"<>|\n\r\t'
     s = "".join(" " if c in bad else c for c in name).strip()
-    return " ".join(s.split())[:limit].rstrip(". ") or "미팅"  # 윈도우는 점·공백으로 끝나는 이름을 못 씀
+    # 윈도우는 점·공백으로 끝나는 이름을 못 씀
+    return " ".join(s.split())[:limit].rstrip(". ") or "미팅"  # i18n: keep
 
 
 def save_to_folder(job_data: dict, m4a: Path | None, transcript: Path, cfg: dict) -> Path:
     """'날짜 시각 미팅명' 폴더를 만들고 전사문(과 녹음 파일을 보관하면 녹음 파일)을 복사한다. 만든 폴더를 돌려준다."""
     started = datetime.fromisoformat(job_data["recording"]["started_at"])
-    title = (job_data.get("meeting") or {}).get("title") or "미팅"
+    title = (job_data.get("meeting") or {}).get("title") or t("미팅", "Meeting")
     base = output_dir(cfg)
     folder = base / f"{started:%Y-%m-%d %H%M} {_safe(title)}"
     n = 2
@@ -67,7 +69,7 @@ def save_to_folder(job_data: dict, m4a: Path | None, transcript: Path, cfg: dict
     stem = f"{started:%Y-%m-%d} {_safe(title)}"
     if m4a is not None:
         shutil.copy2(m4a, folder / f"{stem}.m4a")
-    shutil.copy2(transcript, folder / f"{stem} 전사문.txt")
+    shutil.copy2(transcript, folder / t(f"{stem} 전사문.txt", f"{stem} transcript.txt"))
     return folder
 
 
@@ -78,7 +80,7 @@ def archive_enabled(cfg: dict) -> bool:
 def archive_dir(cfg: dict) -> Path:
     """전사문 보관 폴더 (비워 두면 결과 폴더 안의 '전사문')."""
     d = str(cfg.get("transcript_archive_dir") or "").strip()
-    return Path(os.path.expanduser(d)) if d else output_dir(cfg) / "전사문"
+    return Path(os.path.expanduser(d)) if d else output_dir(cfg) / "전사문"  # i18n: keep
 
 
 def archive_transcript(job_data: dict, transcript: Path, cfg: dict) -> Path:
@@ -89,7 +91,7 @@ def archive_transcript(job_data: dict, transcript: Path, cfg: dict) -> Path:
         target = Path(prev)
     else:
         started = datetime.fromisoformat(job_data["recording"]["started_at"])
-        title = (job_data.get("meeting") or {}).get("title") or "미팅"
+        title = (job_data.get("meeting") or {}).get("title") or t("미팅", "Meeting")
         base = archive_dir(cfg)
         base.mkdir(parents=True, exist_ok=True)
         stem = f"{started:%Y-%m-%d %H%M} {_safe(title)}"

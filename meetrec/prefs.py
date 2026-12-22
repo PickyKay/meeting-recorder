@@ -71,6 +71,18 @@ def set_live_enabled(on: bool) -> None:
     save(data)
 
 
+def language() -> str:
+    """콘솔 UI 언어. 저장값이 없거나 잘못됐으면 한국어."""
+    code = load().get("language", "ko")
+    return code if code in ("ko", "en") else "ko"
+
+
+def set_language(code: str) -> None:
+    data = load()
+    data["language"] = code if code in ("ko", "en") else "ko"
+    save(data)
+
+
 def recipients(account: str) -> tuple[list[str], list[str]]:
     """(알고 있는 주소들, 기본으로 선택된 주소·그룹들). 처음엔 연결된 계정 하나.
 
@@ -99,7 +111,7 @@ def set_default_recipients(selected: list[str]) -> list[str]:
 
 # ---------------------------------------------------------------- 받는 사람 그룹 (슬랙 채널 단위)
 
-_GROUP_RE = re.compile(r"^#[\w.\-가-힣]{1,60}$")
+_GROUP_RE = re.compile(r"^#[\w.\-가-힣]{1,60}$")  # i18n: keep
 
 
 def group_name(s: str) -> str:

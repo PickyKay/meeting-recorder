@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from . import audio, labels, mailer, output, prefs, proc, transcribe
+from . import audio, i18n, labels, mailer, output, prefs, proc, transcribe
 from .config import HISTORY_PATH, JOBS_DIR, LEARNED_LABELS_PATH, load_config
 from .gcal import manual_meeting
 from .google_auth import AuthRequired, get_credentials, gmail_service
@@ -38,11 +38,21 @@ TRANSCRIPT = "transcript.txt"
 PROCESSABLE = ("recorded", "compressed", "transcribed", "sent")
 INBOX_LABEL_EVERY_SEC = 600  # 팀원이 보낸 전사문에 라벨 붙이기 (Gmail 연결 시)
 STEP_LABEL = {
-    "recorded": "준비 중",
-    "compressed": "전사 중",
-    "transcribed": "저장·발송 중",
-    "sent": "정리 중",
+    "recorded": "준비 중",  # i18n: keep
+    "compressed": "전사 중",  # i18n: keep
+    "transcribed": "저장·발송 중",  # i18n: keep
+    "sent": "정리 중",  # i18n: keep
 }
+STEP_LABEL_EN = {
+    "recorded": "Preparing",
+    "compressed": "Transcribing",
+    "transcribed": "Saving and sending",
+    "sent": "Cleaning up",
+}
+
+
+def step_label(status: str) -> str:
+    return i18n.t(STEP_LABEL.get(status, status), STEP_LABEL_EN.get(status, status))
 
 
 def keep_audio(cfg: dict) -> bool:
@@ -71,7 +81,7 @@ class Job:
     @property
     def title(self) -> str:
         m = self.data.get("meeting") or {}
-        return m.get("title") or "(미팅명 미정)"
+        return m.get("title") or i18n.t("(미팅명 미정)", "(Meeting title not set)")
 
     def file(self, name: str) -> Path:
         return self.dir / name
@@ -153,7 +163,8 @@ def recover_interrupted() -> int:
         rec["ended_at"] = datetime.fromtimestamp(pcm.stat().st_mtime).astimezone().isoformat(timespec="seconds")
         if not job.data.get("meeting"):
             started = datetime.fromisoformat(rec["started_at"])
-            job.data["meeting"] = manual_meeting(f"미팅 {started:%H:%M} (복구됨)")
+            job.data["meeting"] = manual_meeting(i18n.t(f"미팅 {started:%H:%M} (복구됨)",
+                                                         f"Meeting {started:%H:%M} (recovered)"))
         job.set_status("recorded")
         n += 1
         log.info("중단된 녹음 복구: %s", job.id)
@@ -297,7 +308,7 @@ class Worker(threading.Thread):
             while job.status in PROCESSABLE:
                 if self._paused.is_set():
                     return
-                self.current = (job.title, STEP_LABEL[job.status])
+                self.current = (job.title, step_label(job.status))
                 self.current_id = job.id
                 self._changed()
                 if job.status == "recorded":
@@ -331,7 +342,10 @@ class Worker(threading.Thread):
             log.warning("Google 인증 필요로 대기: %s", job.id)
             if not self._auth_notified:
                 self._auth_notified = True
-                notify("미팅 녹취", "콘솔에서 'Google 계정 연결'을 눌러 주세요. 연결되면 이어서 발송합니다.", "Google 계정 연결 필요")
+                notify(i18n.app_name(),
+                       i18n.t("콘솔에서 'Google 계정 연결'을 눌러 주세요. 연결되면 이어서 발송합니다.",
+                                "Select 'Connect Google account' in the console. Sending will resume after connection."),
+                       i18n.t("Google 계정 연결 필요", "Google account connection required"))
             return
         if job.data["auto_retries"] > len(delays):
             job.data["next_retry_at"] = None
@@ -339,8 +353,9 @@ class Worker(threading.Thread):
             job.save()
             log.exception("작업 실패 %s — 자동 재시도 %d회를 다 써서 멈춤", job.id, len(delays))
             notify(
-                "미팅 녹취 처리 실패",
-                f"{job.title}: 자동 재시도를 멈췄어요. 파일은 보관 중이며, 콘솔을 열거나 '다시 시도'를 누르면 이어서 처리합니다.",
+                i18n.t("미팅 녹취 처리 실패", "Meeting Recorder processing failed"),
+                i18n.t(f"{job.title}: 자동 재시도를 멈췄어요. 파일은 보관 중이며, 콘솔을 열거나 '다시 시도'를 누르면 이어서 처리합니다.",
+                         f"{job.title}: Automatic retries stopped. Files are safe. Open the console or select 'Retry' to continue."),
             )
             return
         delay = delays[job.data["auto_retries"] - 1]
@@ -359,11 +374,13 @@ class Worker(threading.Thread):
             if job.file(M4A).exists() or job.file(WAV16K).exists():  # 이전에 이 단계까지 했던 경우
                 job.set_status("compressed")
                 return True
-            raise FileNotFoundError(f"녹음 파일이 없습니다: {pcm}")
+            raise FileNotFoundError(i18n.t(f"녹음 파일이 없습니다: {pcm}",
+                                               f"Recording file is missing: {pcm}"))
         min_sec = float(cfg.get("min_duration_sec", 30))
         if pcm.stat().st_size < sr * 2 * min_sec:  # 너무 짧은 녹음: 발송·기록 없이 지운다
             log.info("%d초 미만 녹음이라 발송하지 않고 삭제", int(min_sec))
-            notify("미팅 녹취", f"{int(min_sec)}초 미만 녹음이라 저장하지 않고 지웠어요.")
+            notify(i18n.app_name(), i18n.t(f"{int(min_sec)}초 미만 녹음이라 저장하지 않고 지웠어요.",
+                                                f"Recording was under {int(min_sec)} seconds, so it was deleted without saving."))
             job.delete()
             return False
         if keep_audio(cfg):  # 보낼 녹음 파일(m4a)은 보관할 때만 만든다
@@ -374,7 +391,7 @@ class Worker(threading.Thread):
 
     def _transcribe(self, job: Job, cfg: dict) -> None:
         if self.model_download is not None and self.model_download.state == "downloading":
-            self.current = (job.title, "받아쓰기 모델 내려받는 중")
+            self.current = (job.title, i18n.t("받아쓰기 모델 내려받는 중", "Downloading transcription model"))
             self._changed()
             self.model_download.wait()
         src = job.file(WAV16K)
@@ -416,9 +433,13 @@ class Worker(threading.Thread):
             except OSError as e:  # '문서' 폴더 접근 거부 등: 보관만 못 하고 발송은 계속한다
                 log.warning("전사문 보관 실패 (발송은 계속): %s", e)
                 if not job.data.get("archive_error"):
-                    notify("미팅 녹취", f"{job.title}: 전사문을 보관 폴더에 저장하지 못했어요. " + (
-                        "'문서' 폴더에 저장할 수 있는지 확인해 주세요." if IS_WINDOWS else
-                        "시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더에서 '문서' 접근을 허용해 주세요."))
+                    ko_help = ("'문서' 폴더에 저장할 수 있는지 확인해 주세요." if IS_WINDOWS else  # i18n: keep
+                               "시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더에서 '문서' 접근을 허용해 주세요.")  # i18n: keep
+                    en_help = ("Check access to the Documents folder." if IS_WINDOWS else
+                               "Allow Documents access in System Settings → Privacy & Security → Files & Folders.")
+                    notify(i18n.app_name(), i18n.t(
+                        f"{job.title}: 전사문을 보관 폴더에 저장하지 못했어요. {ko_help}",
+                        f"{job.title}: Could not save the transcript to the archive folder. {en_help}"))
                 job.data["archive_error"] = str(e)[:300]
             else:
                 job.data["archived_transcript"] = str(path)
@@ -508,14 +529,15 @@ class Worker(threading.Thread):
                         audio_path=part_path,
                         audio_filename=f"{stem}.m4a" if total == 1 else f"{stem}_{i}of{total}.m4a",
                         transcript_path=job.file(TRANSCRIPT) if i == 1 else None,
-                        transcript_filename=f"{stem}_전사문.txt",
+                        transcript_filename=i18n.t(f"{stem}_전사문.txt", f"{stem}_transcript.txt"),
                         transcript_text=transcript_text,
                         label_names=label_names,
                         groups=groups,
                     )
                     size = mailer.attachment_size(msg)
                     if size > max_bytes:
-                        raise RuntimeError(f"첨부 용량 초과 ({size / 1e6:.1f}MB)")
+                        raise RuntimeError(i18n.t(f"첨부 용량 초과 ({size / 1e6:.1f}MB)",
+                                                  f"Attachment limit exceeded ({size / 1e6:.1f}MB)"))
                     mid = mailer.send(svc, msg)
                 state["message_id"] = mid
                 job.save()
@@ -530,7 +552,8 @@ class Worker(threading.Thread):
             if not mailer.verify(svc, state["message_id"], label_ids):
                 state["labeled"] = False
                 job.save()
-                raise RuntimeError(f"{i}/{total}번 메일의 발송·라벨을 확인하지 못했습니다")
+                raise RuntimeError(i18n.t(f"{i}/{total}번 메일의 발송·라벨을 확인하지 못했습니다",
+                                           f"Could not verify sending and labels for email {i}/{total}"))
 
     def _cleanup(self, job: Job) -> None:
         record = {
@@ -555,6 +578,10 @@ class Worker(threading.Thread):
         job.delete()
         log.info("처리 완료, 작업 파일 정리: %s", job.id)
         if n:
-            notify("미팅 녹취 발송 완료", f"{job.title}" + (f" ({n}통)" if n > 1 else "") + " — 메일함을 확인하세요.")
+            notify(i18n.t("미팅 녹취 발송 완료", "Meeting Recorder: sent"),
+                   i18n.t(f"{job.title}" + (f" ({n}통)" if n > 1 else "") + " — 메일함을 확인하세요.",
+                            f"{job.title}" + (f" ({n} emails)" if n > 1 else "") + " — Check your inbox."))
         else:
-            notify("미팅 녹취 저장 완료", f"{job.title} — 문서 > 미팅녹취 폴더에 전사문을 저장했어요.")
+            notify(i18n.t("미팅 녹취 저장 완료", "Meeting Recorder: saved"),
+                   i18n.t(f"{job.title} — 문서 > 미팅녹취 폴더에 전사문을 저장했어요.",
+                            f"{job.title} — Transcript saved in Documents > 미팅녹취."))  # i18n: keep

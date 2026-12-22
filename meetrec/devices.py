@@ -7,7 +7,25 @@
 
 from __future__ import annotations
 
-KIND_LABEL = {"input": "마이크", "output": "듣는 기기"}
+from .i18n import lang, t
+
+KIND_LABEL = {"input": "마이크", "output": "듣는 기기"}  # i18n: keep
+KIND_LABEL_EN = {"input": "microphone", "output": "listening device"}
+
+
+def kind_label(kind: str) -> str:
+    return t(KIND_LABEL.get(kind, kind), KIND_LABEL_EN.get(kind, kind))
+
+
+def display_name(name: str) -> str:
+    if lang() != "en":
+        return name
+    if name.startswith("외장 "):  # i18n: keep
+        name = f"External {name.removeprefix('외장 ')}"  # i18n: keep
+    for suffix, replacement in ((" 마이크", " Microphone"), (" 스피커", " Speakers"), (" 헤드폰", " Headphones")):  # i18n: keep
+        if name.endswith(suffix):
+            return f"{name[:-len(suffix)]}{replacement}"
+    return name
 
 
 def _is_hidden(d: dict) -> bool:
@@ -56,8 +74,11 @@ def resolve(devices: list[dict], saved: dict | None, legacy_mic: str = "") -> di
                 return found
             alt = fallback or (pool[0] if pool else None)
             if alt:
+                old = choice.get("name") or choice["uid"]
                 notes.append(
-                    f"지난번 {KIND_LABEL[kind]}({choice.get('name') or choice['uid']})가 연결돼 있지 않아 {alt['name']}를 써요"
+                    t(f"지난번 {KIND_LABEL[kind]}({old})가 연결돼 있지 않아 {alt['name']}를 써요",
+                      f"The previous {KIND_LABEL_EN[kind]} ({display_name(old)}) isn't connected, "
+                      f"so {display_name(alt['name'])} will be used")
                 )
             return alt
         if kind == "input" and legacy_mic:  # 설정 파일의 mic_device (예전 방식)
@@ -72,5 +93,7 @@ def resolve(devices: list[dict], saved: dict | None, legacy_mic: str = "") -> di
     # 같은 기기(예: 에어팟)를 마이크·듣는 기기로 골랐는데 없으면 안내를 한 줄로
     si, so = saved.get("input") or {}, saved.get("output") or {}
     if len(notes) == 2 and si.get("uid") and si.get("name") == so.get("name") and chosen_in and chosen_out:
-        notes = [f"지난번 기기({si['name']})가 연결돼 있지 않아 {chosen_in['name']}·{chosen_out['name']}를 써요"]
+        notes = [t(f"지난번 기기({si['name']})가 연결돼 있지 않아 {chosen_in['name']}·{chosen_out['name']}를 써요",
+                   f"The previous device ({display_name(si['name'])}) isn't connected, so "
+                   f"{display_name(chosen_in['name'])} and {display_name(chosen_out['name'])} will be used")]
     return {"inputs": ins, "outputs": outs, "input": chosen_in, "output": chosen_out, "notes": notes}

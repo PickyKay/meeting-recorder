@@ -13,6 +13,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 import objc
 import rumps
@@ -21,7 +22,7 @@ from AppKit import NSApplication, NSMenu, NSMenuItem, NSPasteboard, NSPasteboard
 from Foundation import NSObject
 from PyObjCTools import AppHelper
 
-from meetrec import appicon, audiodev, callmode, devices, dialogs, labels, maccal, output, output_switch, prefs
+from meetrec import appicon, audiodev, callmode, devices, dialogs, i18n, jobs, labels, maccal, output, output_switch, prefs
 from meetrec.display import meter as _meter, short_when as _short_when
 from meetrec.config import (
     CONFIG_PATH,
@@ -40,13 +41,14 @@ from meetrec.gcal import console_meeting, find_current_events, list_events, manu
 from meetrec.google_auth import AuthRequired, get_credentials, gmail_service, has_client_secret
 from meetrec.hotkey import GlobalHotKey
 from meetrec import transcribe
-from meetrec.jobs import PCM, PROCESSABLE, STEP_LABEL, Job, Worker, all_jobs, recover_interrupted
+from meetrec.jobs import PCM, PROCESSABLE, Job, Worker, all_jobs, recover_interrupted
 from meetrec.mailer import my_address
 from meetrec.model import ModelDownload
 from meetrec.notify import notify
 from meetrec.recorder import DeviceNotFound, Recorder, find_input_device
 from meetrec.taprecorder import TapRecorder
 from meetrec.taprecorder import supported as tap_supported
+from meetrec.i18n import t
 
 log = logging.getLogger("app")
 
@@ -72,7 +74,7 @@ class MeetRecAppDelegate(_rumps_impl.NSApp):
     def applicationDidBecomeActive_(self, notification):
         # 사용자가 앱을 다시 열었을 때(Dock·창 클릭) 멈춰 둔 처리를 이어서 한다.
         if _APP is not None:
-            AppHelper.callAfter(_APP.resume_processing, "앱을 다시 열었어요")
+            AppHelper.callAfter(_APP.resume_processing, t("앱을 다시 열었어요", "The app was reopened"))
 
     @objc.typedSelector(b"Q@:@")
     def applicationShouldTerminate_(self, sender):
@@ -127,7 +129,10 @@ def _display_asleep() -> bool:
 def _event_label(m: dict) -> str:
     s = datetime.fromisoformat(m["start"].replace("Z", "+00:00")).astimezone()
     e = datetime.fromisoformat(m["end"].replace("Z", "+00:00")).astimezone()
-    return f"{s:%H:%M}–{e:%H:%M}  {m['title']}  (참석자 {len(m['attendees'])}명)"
+    return t(
+        f"{s:%H:%M}–{e:%H:%M}  {m['title']}  (참석자 {len(m['attendees'])}명)",
+        f"{s:%H:%M}–{e:%H:%M}  {m['title']}  ({len(m['attendees'])} attendees)",
+    )
 
 
 class MeetingRecorderApp(rumps.App):
@@ -147,7 +152,7 @@ class MeetingRecorderApp(rumps.App):
         self.console = None
         self.account = prefs.load().get("account", "")
         self._events: list[dict] = []
-        self._events_note = "불러오는 중…"
+        self._events_note = "loading"
         self._events_loading = False
         self._toast: str | None = None
         self._select_key: str | None = None
@@ -164,7 +169,7 @@ class MeetingRecorderApp(rumps.App):
         self._perm_requesting = False
         self._volume_cache: tuple[float, float | None] = (0.0, None)
         self._preselect_pending = False
-        self._warning: str | None = None           # 콘솔 상단 경고
+        self._warning: Callable[[], str] | None = None  # 콘솔 상단 경고
         self._stall_notified = False
         self._silent_notified = False
         rumps.events.on_sleep.register(lambda: self._on_sleep())
@@ -174,13 +179,22 @@ class MeetingRecorderApp(rumps.App):
         global _APP
         _APP = self
 
-        self.toggle_item = rumps.MenuItem("녹음 시작", callback=self.on_toggle)
-        self.status_item = rumps.MenuItem("대기 중")
-        self.queue_item = rumps.MenuItem("처리 대기 없음")
-        self.retry_item = rumps.MenuItem("실패한 작업 지금 다시 시도", callback=self.on_retry)
-        self.google_item = rumps.MenuItem("Google 계정 연결…", callback=self.on_connect_google)
+        self.console_item = rumps.MenuItem(t("콘솔 열기…", "Open console…"), callback=lambda _: self.open_console())
+        self.toggle_item = rumps.MenuItem(t("녹음 시작", "Start recording"), callback=self.on_toggle)
+        self.status_item = rumps.MenuItem(t("대기 중", "Idle"))
+        self.queue_item = rumps.MenuItem(t("처리 대기 없음", "No recordings waiting"))
+        self.retry_item = rumps.MenuItem(t("실패한 작업 지금 다시 시도", "Retry failed jobs now"), callback=self.on_retry)
+        self.google_item = rumps.MenuItem(t("Google 계정 연결…", "Connect Google account…"), callback=self.on_connect_google)
+        self.config_item = rumps.MenuItem(t("설정 파일 열기", "Open config file"), callback=self.on_open_config)
+        self.jobs_item = rumps.MenuItem(
+            t("작업 폴더 열기", "Open jobs folder"), callback=lambda _: subprocess.run(["open", str(JOBS_DIR)])
+        )
+        self.log_item = rumps.MenuItem(
+            t("로그 보기", "View log"), callback=lambda _: subprocess.run(["open", str(LOG_DIR / "app.log")])
+        )
+        self.quit_item = rumps.MenuItem(t("종료", "Quit"), callback=self.on_quit)
         self.menu = [
-            rumps.MenuItem("콘솔 열기…", callback=lambda _: self.open_console()),
+            self.console_item,
             None,
             self.toggle_item,
             self.status_item,
@@ -188,11 +202,11 @@ class MeetingRecorderApp(rumps.App):
             self.retry_item,
             None,
             self.google_item,
-            rumps.MenuItem("설정 파일 열기", callback=self.on_open_config),
-            rumps.MenuItem("작업 폴더 열기", callback=lambda _: subprocess.run(["open", str(JOBS_DIR)])),
-            rumps.MenuItem("로그 보기", callback=lambda _: subprocess.run(["open", str(LOG_DIR / "app.log")])),
+            self.config_item,
+            self.jobs_item,
+            self.log_item,
             None,
-            rumps.MenuItem("종료", callback=self.on_quit),
+            self.quit_item,
         ]
 
         n = recover_interrupted()
@@ -215,10 +229,16 @@ class MeetingRecorderApp(rumps.App):
             self.hotkey_label = self.hotkey.label
         except Exception as e:
             log.exception("단축키 등록 실패")
-            notify("미팅 녹취", f"단축키를 등록하지 못했습니다: {e}. 메뉴바 아이콘으로 녹음하세요.")
+            notify(i18n.app_name(), t(
+                f"단축키를 등록하지 못했습니다: {e}. 메뉴바 아이콘으로 녹음하세요.",
+                f"Could not register the shortcut: {e}. Use the menu bar icon to record.",
+            ))
         self._install_app_menu()
         if _display_asleep():  # 노트북을 닫은 채(다크 웨이크 중) 앱이 다시 시작된 경우: 앱을 열 때까지 처리하지 않음
-            self.worker.pause("화면이 꺼진 상태에서 앱이 시작돼 처리를 멈췄어요")
+            self.worker.pause(t(
+                "화면이 꺼진 상태에서 앱이 시작돼 처리를 멈췄어요",
+                "Processing paused because the app started while the display was off",
+            ))
         self.refresh()
         self._restore_stale_output()
         self._check_mic_permission(prompt=True)
@@ -243,31 +263,48 @@ class MeetingRecorderApp(rumps.App):
             return True
 
     # ------------------------------------------------------------------ 화면 갱신
-    def refresh(self):
+    def _retitle_menus(self, summary: dict | None = None) -> None:
+        self.console_item.title = t("콘솔 열기…", "Open console…")
+        self.retry_item.title = t("실패한 작업 지금 다시 시도", "Retry failed jobs now")
+        self.config_item.title = t("설정 파일 열기", "Open config file")
+        self.jobs_item.title = t("작업 폴더 열기", "Open jobs folder")
+        self.log_item.title = t("로그 보기", "View log")
+        self.quit_item.title = t("종료", "Quit")
         hk = f"  ({self.hotkey_label})" if self.hotkey_label else ""
-        s = self.worker.summary()
+        s = summary or self.worker.summary()
         if self.recorder:
-            self.toggle_item.title = f"녹음 종료{hk}"
-            title = self.job.title if self.job and self.job.data.get("meeting") else "일정 확인 중…"
-            self.status_item.title = f"녹음 중: {title}"
+            self.toggle_item.title = t(f"녹음 종료{hk}", f"Stop recording{hk}")
+            title = self.job.title if self.job and self.job.data.get("meeting") else t("일정 확인 중…", "Checking calendar…")
+            self.status_item.title = t(f"녹음 중: {title}", f"Recording: {title}")
         else:
-            self.toggle_item.title = f"녹음 시작{hk}"
+            self.toggle_item.title = t(f"녹음 시작{hk}", f"Start recording{hk}")
             if s["current"]:
-                self.status_item.title = f"처리 중: {s['current'][0]} ({s['current'][1]})"
+                self.status_item.title = t(
+                    f"처리 중: {s['current'][0]} ({s['current'][1]})",
+                    f"Processing: {s['current'][0]} ({s['current'][1]})",
+                )
             else:
-                self.status_item.title = "대기 중"
+                self.status_item.title = t("대기 중", "Idle")
+        if s["pending"]:
+            fail = t(f", 재시도 대기 {s['failing']}건", f", {s['failing']} waiting to retry") if s["failing"] else ""
+            self.queue_item.title = t(f"처리 대기 {s['pending']}건{fail}", f"{s['pending']} waiting{fail}")
+        else:
+            self.queue_item.title = t("처리 대기 없음", "No recordings waiting")
+        self.google_item.title = (
+            t("Google 계정 다시 연결…", "Reconnect Google account…") if TOKEN_PATH.exists()
+            else t("Google 계정 연결…", "Connect Google account…")
+        )
+
+    def refresh(self):
+        s = self.worker.summary()
+        self._retitle_menus(s)
+        if not self.recorder:
             if s["current"]:
                 self.title = ICON_BUSY
             elif s["failing"]:
                 self.title = f"{ICON_WARN}{s['failing']}"
             else:
                 self.title = ICON_IDLE
-        if s["pending"]:
-            fail = f", 재시도 대기 {s['failing']}건" if s["failing"] else ""
-            self.queue_item.title = f"처리 대기 {s['pending']}건{fail}"
-        else:
-            self.queue_item.title = "처리 대기 없음"
-        self.google_item.title = "Google 계정 다시 연결…" if TOKEN_PATH.exists() else "Google 계정 연결…"
         self._update_dock(s)
         if self.console is not None and self.console.is_visible():
             self.push_console()
@@ -303,8 +340,10 @@ class MeetingRecorderApp(rumps.App):
                 msg = json.loads(path.read_text(encoding="utf-8"))
                 path.unlink()
                 self._handle_console(msg)
+            state = self.console_state()
+            state["_menu_titles"] = [item.title for item in self.menu.values() if hasattr(item, "title")]
             Path(f"{path}.state.json").write_text(
-                json.dumps(self.console_state(), ensure_ascii=False), encoding="utf-8"
+                json.dumps(state, ensure_ascii=False), encoding="utf-8"
             )
         except Exception:
             log.exception("테스트 제어 파일 처리 실패: %s", path)
@@ -347,16 +386,28 @@ class MeetingRecorderApp(rumps.App):
                 self._warning = None
                 if getattr(rec, "restarts_without_audio", 0) >= 3:
                     # 다시 연결해도 소리가 전혀 안 들어옴: '계속됩니다'가 아니라 녹음이 안 되고 있다고 알린다
-                    self._warning = "녹음에 소리가 들어오지 않고 있어요. 녹음을 종료하고 다시 시작해 주세요."
+                    self._warning = lambda: t(
+                        "녹음에 소리가 들어오지 않고 있어요. 녹음을 종료하고 다시 시작해 주세요.",
+                        "No audio is reaching the recording. Stop and start the recording again.",
+                    )
                     if not self._silent_notified:
                         log.warning("녹음 도우미를 %d번 다시 시작해도 소리가 들어오지 않음", rec.restarts_without_audio)
-                        notify("미팅 녹취", "녹음에 소리가 들어오지 않고 있어요. 녹음을 종료하고 다시 시작해 주세요.")
+                        notify(i18n.app_name(), t(
+                            "녹음에 소리가 들어오지 않고 있어요. 녹음을 종료하고 다시 시작해 주세요.",
+                            "No audio is reaching the recording. Stop and start the recording again.",
+                        ))
                         self._silent_notified = True
                 elif not self._stall_notified and getattr(rec, "got_audio", True):
-                    notify("미팅 녹취", "녹음이 잠깐 끊겨 다시 연결했어요. 녹음은 계속됩니다.")
+                    notify(i18n.app_name(), t(
+                        "녹음이 잠깐 끊겨 다시 연결했어요. 녹음은 계속됩니다.",
+                        "Recording briefly disconnected and reconnected. Recording continues.",
+                    ))
                     self._stall_notified = True
             else:
-                self._warning = "녹음 기기 연결이 끊겼어요. 녹음을 종료하고 다시 시작해 주세요."
+                self._warning = lambda: t(
+                    "녹음 기기 연결이 끊겼어요. 녹음을 종료하고 다시 시작해 주세요.",
+                    "The recording device disconnected. Stop and start the recording again.",
+                )
         if getattr(rec, "kind", "") == "tap":
             return  # BlackHole 없는 녹음은 출력 기기와 상관없음
         oc = self.cfg.get("output_switch") or {}
@@ -376,12 +427,20 @@ class MeetingRecorderApp(rumps.App):
         try:
             info = audiodev.prepare_output(target, main=new_main, activate=True)
         except audiodev.AudioDevError as e:
-            self._warning = f"소리 출력이 바뀌어 상대방 소리가 녹음되지 않고 있어요 ({e})"
+            error = str(e)
+            self._warning = lambda: t(
+                f"소리 출력이 바뀌어 상대방 소리가 녹음되지 않고 있어요 ({error})",
+                f"The audio output changed, so the other side is not being recorded ({error})",
+            )
             return
         self._rec_listen_uid = info.get("main_uid")
         self._rec_audio["output"] = info.get("main_name")
+        shown_name = devices.display_name(info.get("main_name") or "")
         log.info("녹음 중 출력 변경 감지 → %s + BlackHole로 다시 연결", info.get("main_name"))
-        notify("미팅 녹취", f"소리 출력을 {info.get('main_name')}(으)로 바꿨어요. 녹음은 계속됩니다. 볼륨은 콘솔에서 조절하세요.")
+        notify(i18n.app_name(), t(
+            f"소리 출력을 {info.get('main_name')}(으)로 바꿨어요. 녹음은 계속됩니다. 볼륨은 콘솔에서 조절하세요.",
+            f"Audio output changed to {shown_name}. Recording continues. Adjust volume in the console.",
+        ))
         self.push_console()
 
     def _keep_sound_normal(self) -> None:
@@ -422,11 +481,13 @@ class MeetingRecorderApp(rumps.App):
         멈춘 작업은 사용자가 앱을 다시 열 때(콘솔·Dock 클릭·앱 실행) 이어서 한다.
         """
         self._asleep = True
-        self.worker.pause("노트북을 닫아 처리를 멈췄어요")
+        self.worker.pause(t("노트북을 닫아 처리를 멈췄어요", "Processing paused because the laptop was closed"))
         if self.recorder:
             log.info("노트북 잠자기 → 녹음 종료로 처리")
             try:
-                self.stop_recording(reason="노트북을 닫아 녹음을 종료했어요")
+                self.stop_recording(reason=t(
+                    "노트북을 닫아 녹음을 종료했어요", "Recording stopped because the laptop was closed"
+                ))
             except Exception:
                 log.exception("잠자기 중 녹음 종료 실패")
 
@@ -443,7 +504,10 @@ class MeetingRecorderApp(rumps.App):
             return
         n = self.worker.summary()["pending"]
         if n:
-            notify("미팅 녹취", f"처리를 기다리는 녹음이 {n}건 있어요. Dock의 🎙를 눌러 앱을 열면 이어서 처리합니다.")
+            notify(i18n.app_name(), t(
+                f"처리를 기다리는 녹음이 {n}건 있어요. Dock의 🎙를 눌러 앱을 열면 이어서 처리합니다.",
+                f"{n} recordings are waiting. Click 🎙 in the Dock to open the app and resume processing.",
+            ))
 
     def resume_processing(self, why: str = "") -> None:
         """멈춰 둔 처리와 자동 재시도를 멈춘 작업을 다시 시작한다 (앱을 열었을 때)."""
@@ -467,7 +531,7 @@ class MeetingRecorderApp(rumps.App):
                 v = None
             self._volume_cache = (now, v)
         v = self._volume_cache[1]
-        return {"device": self._rec_audio.get("output") or "", "value": v} if v is not None else None
+        return {"device": devices.display_name(self._rec_audio.get("output") or ""), "value": v} if v is not None else None
 
     def set_listen_volume(self, value: float) -> None:
         if self._rec_listen_uid:
@@ -594,21 +658,29 @@ class MeetingRecorderApp(rumps.App):
         self.refresh()
         menu = NSMenu.alloc().init()
         menu.setAutoenablesItems_(False)
-        menu.addItem_(self._menu_item("콘솔 열기", "d_console", self.open_console))
+        menu.addItem_(self._menu_item(t("콘솔 열기", "Open console"), "d_console", self.open_console))
         menu.addItem_(NSMenuItem.separatorItem())
         if self.recorder:
-            menu.addItem_(self._menu_item(f"녹음 종료 ({_fmt_elapsed(self.recorder.elapsed)})", "d_toggle", self.on_toggle))
+            elapsed = _fmt_elapsed(self.recorder.elapsed)
+            menu.addItem_(self._menu_item(t(f"녹음 종료 ({elapsed})", f"Stop recording ({elapsed})"), "d_toggle", self.on_toggle))
         else:
-            menu.addItem_(self._menu_item("녹음 시작", "d_toggle", self.on_toggle))
+            menu.addItem_(self._menu_item(t("녹음 시작", "Start recording"), "d_toggle", self.on_toggle))
         menu.addItem_(self._menu_item(self.status_item.title))
         menu.addItem_(self._menu_item(self.queue_item.title))
         menu.addItem_(NSMenuItem.separatorItem())
         if self.worker.summary()["failing"]:
-            menu.addItem_(self._menu_item("실패한 작업 지금 다시 시도", "d_retry", lambda: self.on_retry(None)))
+            menu.addItem_(self._menu_item(
+                t("실패한 작업 지금 다시 시도", "Retry failed jobs now"),
+                "d_retry", lambda: self.on_retry(None),
+            ))
         menu.addItem_(self._menu_item(self.google_item.title, "d_google", lambda: self.on_connect_google(None)))
-        menu.addItem_(self._menu_item("설정 파일 열기", "d_config", lambda: self.on_open_config(None)))
-        menu.addItem_(self._menu_item("작업 폴더 열기", "d_jobs", lambda: subprocess.run(["open", str(JOBS_DIR)])))
-        menu.addItem_(self._menu_item("로그 보기", "d_log", lambda: subprocess.run(["open", str(LOG_DIR / "app.log")])))
+        menu.addItem_(self._menu_item(t("설정 파일 열기", "Open config file"), "d_config", lambda: self.on_open_config(None)))
+        menu.addItem_(self._menu_item(
+            t("작업 폴더 열기", "Open jobs folder"), "d_jobs", lambda: subprocess.run(["open", str(JOBS_DIR)])
+        ))
+        menu.addItem_(self._menu_item(
+            t("로그 보기", "View log"), "d_log", lambda: subprocess.run(["open", str(LOG_DIR / "app.log")])
+        ))
         return menu
 
     def _install_app_menu(self) -> None:
@@ -617,13 +689,17 @@ class MeetingRecorderApp(rumps.App):
             main = NSMenu.alloc().init()
             app_item = NSMenuItem.alloc().init()
             main.addItem_(app_item)
-            sub = NSMenu.alloc().initWithTitle_("미팅 녹취")
+            sub = NSMenu.alloc().initWithTitle_(i18n.app_name())
             sub.setAutoenablesItems_(False)
-            sub.addItem_(self._menu_item("콘솔 열기", "m_console", self.open_console, "0"))
-            sub.addItem_(self._menu_item("녹음 시작/종료", "m_toggle", self.on_toggle))
-            sub.addItem_(self._menu_item("설정 파일 열기…", "m_config", lambda: self.on_open_config(None), ","))
+            sub.addItem_(self._menu_item(t("콘솔 열기", "Open console"), "m_console", self.open_console, "0"))
+            sub.addItem_(self._menu_item(t("녹음 시작/종료", "Start/stop recording"), "m_toggle", self.on_toggle))
+            sub.addItem_(self._menu_item(
+                t("설정 파일 열기…", "Open config file…"), "m_config", lambda: self.on_open_config(None), ","
+            ))
             sub.addItem_(NSMenuItem.separatorItem())
-            sub.addItem_(self._menu_item("미팅 녹취 종료", "m_quit", lambda: self.on_quit(None), "q"))
+            sub.addItem_(self._menu_item(
+                t("미팅 녹취 종료", "Quit Meeting Recorder"), "m_quit", lambda: self.on_quit(None), "q"
+            ))
             app_item.setSubmenu_(sub)
             NSApplication.sharedApplication().setMainMenu_(main)
         except Exception:
@@ -643,11 +719,11 @@ class MeetingRecorderApp(rumps.App):
                 self.console = ConsoleWindow(self.on_console_message)
             except Exception as e:
                 log.exception("콘솔을 열지 못함")
-                dialogs.info("콘솔을 열 수 없습니다", str(e))
+                dialogs.info(t("콘솔을 열 수 없습니다", "Cannot open console"), str(e))
                 return
         self.console.show()
         log.info("콘솔 열기")
-        self.resume_processing("콘솔을 열었어요")
+        self.resume_processing(t("콘솔을 열었어요", "The console was opened"))
         if self._capture_mode() == "tap" and self._capture_permission(fresh=True) == "unknown":
             self._request_capture_permission()
         self._ensure_archive_dir()
@@ -753,15 +829,24 @@ class MeetingRecorderApp(rumps.App):
                 self._events, self._events_note = events, ""
                 AppHelper.callAfter(self._preselect_current_event)
             except AuthRequired:
-                self._events_note = "Google 계정을 다시 연결해 주세요"
+                self._events_note = "reconnect"
             except Exception as e:
                 log.warning("일정 목록 조회 실패: %s", e)
-                self._events_note = "일정을 불러오지 못했어요"
+                self._events_note = "failed"
             finally:
                 self._events_loading = False
             AppHelper.callAfter(self.push_console)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _events_note_text(self) -> str:
+        if self._events_note == "loading":
+            return t("불러오는 중…", "Loading…")
+        if self._events_note == "reconnect":
+            return t("Google 계정을 다시 연결해 주세요", "Reconnect your Google account")
+        if self._events_note == "failed":
+            return t("일정을 불러오지 못했어요", "Could not load events")
+        return ""
 
     def _console_meeting(self, key: str) -> dict | None:
         if key.startswith("cal:"):
@@ -816,30 +901,31 @@ class MeetingRecorderApp(rumps.App):
             st = job.status
             error = ""
             if job is self.job or (self.job and job.id == self.job.id):
-                status, tone = "녹음 중", "rec"
+                status, tone = t("녹음 중", "Recording"), "rec"
             elif st == "recording":
-                status, tone = "녹음 중", "rec"
+                status, tone = t("녹음 중", "Recording"), "rec"
             elif st == "awaiting_meeting":
-                status, tone = "미팅명 입력 대기", "warn"
+                status, tone = t("미팅명 입력 대기", "Waiting for meeting name"), "warn"
             elif st in PROCESSABLE and job.id == current_id:
-                status, tone = STEP_LABEL.get(st, "처리 중"), "busy"
+                status, tone = jobs.step_label(st), "busy"
             elif st in PROCESSABLE and d.get("gave_up"):
-                status, tone = "자동 재시도 멈춤", "error"
+                status, tone = t("자동 재시도 멈춤", "Automatic retries stopped"), "error"
                 error = str(d.get("last_error") or "")[:200]
             elif st in PROCESSABLE and self.worker.paused:
-                status, tone = "대기 (노트북 닫힘)", "muted"
+                status, tone = t("대기 (노트북 닫힘)", "Waiting (laptop closed)"), "muted"
             elif st in PROCESSABLE and d.get("last_error"):
-                status, tone = f"재시도 대기 ({d.get('auto_retries', d.get('attempts', 0))}회째)", "error"
+                n = d.get("auto_retries", d.get("attempts", 0))
+                status, tone = t(f"재시도 대기 ({n}회째)", f"Waiting to retry (attempt {n})"), "error"
                 error = str(d.get("last_error"))[:200]
             else:
-                status, tone = "처리 대기", "muted"
+                status, tone = t("처리 대기", "Waiting"), "muted"
             labels_ = [n.split("/", 1)[1] for n in (d.get("label_names") or []) if "/" in n]
             if not labels_ and meeting:
                 labels_ = self._preview_labels(meeting)
             elapsed = self.recorder.elapsed if (self.job and job.id == self.job.id and self.recorder) else rec.get("duration_sec")
             rows.append({
                 "when": when(rec.get("started_at") or d.get("created_at")),
-                "title": meeting.get("title") or "(미팅 확인 중)",
+                "title": meeting.get("title") or t("(미팅 확인 중)", "(Checking meeting)"),
                 "duration": dur(elapsed),
                 "labels": labels_,
                 "recipients": d.get("sent_to") or d.get("recipients") or [],
@@ -853,13 +939,14 @@ class MeetingRecorderApp(rumps.App):
             folder = h.get("folder") or ""
             if folder and not Path(folder).exists():
                 folder = ""  # 사용자가 옮기거나 지운 경우
-            status = ("발송 완료" + (f" ({len(mids)}통)" if len(mids) > 1 else "")) if mids else "저장 완료"
+            count = t(f" ({len(mids)}통)", f" ({len(mids)} messages)") if len(mids) > 1 else ""
+            status = t(f"발송 완료{count}", f"Sent{count}") if mids else t("저장 완료", "Saved")
             rows.append({
                 "when": when(h.get("sent_at")),
                 "title": h.get("title") or "",
                 "duration": dur(h.get("duration_sec")),
                 "labels": [n.split("/", 1)[1] for n in (h.get("labels") or []) if "/" in n],
-                "recipients": h.get("recipients") or ([] if mids else ["내 맥 폴더"]),
+                "recipients": h.get("recipients") or ([] if mids else [t("내 맥 폴더", "My Mac folder")]),
                 "status": status, "tone": "ok", "error": "", "link": link, "folder": folder,
                 "transcript": _existing(h.get("transcript")),
             })
@@ -877,11 +964,15 @@ class MeetingRecorderApp(rumps.App):
                 if e not in known and not e.startswith("#"):
                     known.append(e)
             selected = job_recipients
-            source_label = {"calendar": "캘린더 일정", "console": "콘솔에서 만든 미팅", "manual": "직접 입력"}
+            source_label = {
+                "calendar": t("캘린더 일정", "Calendar event"),
+                "console": t("콘솔에서 만든 미팅", "Console meeting"),
+                "manual": t("직접 입력", "Entered manually"),
+            }
             recording = {
-                "title": meeting["title"] if meeting else "일정 확인 중…",
+                "title": meeting["title"] if meeting else t("일정 확인 중…", "Checking calendar…"),
                 "resolved": bool(meeting),
-                "source_label": source_label.get((meeting or {}).get("source"), "확인 중"),
+                "source_label": source_label.get((meeting or {}).get("source"), t("확인 중", "Checking")),
                 "labels": self._preview_labels(meeting) if meeting else [],
                 "attendees_text": ", ".join(a["email"] for a in (meeting or {}).get("attendees", [])[:8]),
                 "elapsed": self.recorder.elapsed,
@@ -899,7 +990,7 @@ class MeetingRecorderApp(rumps.App):
             recording.update(
                 mode=rinfo.get("mode") or "inperson",
                 mode_detected=rinfo.get("mode_detected") or "",
-                mic=(self._rec_audio or {}).get("input") or rinfo.get("mic") or "",
+                mic=devices.display_name((self._rec_audio or {}).get("input") or rinfo.get("mic") or ""),
                 levels={"sys": _meter(lv_sys), "mic": _meter(lv_mic)},
             )
         events = []
@@ -932,26 +1023,32 @@ class MeetingRecorderApp(rumps.App):
             self._console_mode = mode
         audio = self._resolve_audio(mode=mode)
         state = {
+            "lang": i18n.lang(),
+            "app_name": i18n.app_name(),
             "mode": mode,
             "mode_auto": not self._mode_manual and not self.recorder,
             "mode_reason": mode_reason,
             "mode_hint": self._mode_cache[3] if not self._mode_manual and not self.recorder else "",
-            "warning": self._warning,
+            "warning": self._warning() if self._warning else None,
             "volume": self._listen_volume() if self.recorder else None,
             "audio": {
-                "inputs": [{"uid": d["uid"], "name": d["name"], "builtin": devices.is_builtin(d)} for d in audio["inputs"]],
-                "outputs": [{"uid": d["uid"], "name": d["name"], "builtin": devices.is_builtin(d)} for d in audio["outputs"]],
+                "inputs": [{"uid": d["uid"], "name": devices.display_name(d["name"]), "builtin": devices.is_builtin(d)} for d in audio["inputs"]],
+                "outputs": [{"uid": d["uid"], "name": devices.display_name(d["name"]), "builtin": devices.is_builtin(d)} for d in audio["outputs"]],
                 "input": (audio["input"] or {}).get("uid", ""),
                 "output": (audio["output"] or {}).get("uid", ""),
                 "notes": audio["notes"],
-                "in_use": self._rec_audio if self.recorder else None,
+                "in_use": ({key: devices.display_name(value or "") for key, value in self._rec_audio.items()}
+                           if self.recorder else None),
             },
             "hotkey": self.hotkey_label,
             "can_record": True,
             "recording": recording,
             "processing": f"{s['current'][0]} · {s['current'][1]}" if s["current"] else (
-                f"{s['paused']} · 처리 대기 {s['pending']}건" if s["paused"] and s["pending"] else ""),
-            "meetings": {"events": events, "events_note": self._events_note, "console": console_meetings},
+                t(
+                    f"{s['paused']} · 처리 대기 {s['pending']}건",
+                    f"{s['paused']} · {s['pending']} waiting",
+                ) if s["paused"] and s["pending"] else ""),
+            "meetings": {"events": events, "events_note": self._events_note_text(), "console": console_meetings},
             "recipients": {"known": known, "selected": selected, "groups": prefs.groups()},
             "team": dict(zip(("email", "enabled"), prefs.team())),
             "jobs": self._job_rows(),
@@ -991,12 +1088,22 @@ class MeetingRecorderApp(rumps.App):
         log.info("콘솔: %s", action)
         if action == "ready":
             pass
+        elif action == "set_language":
+            i18n.set_lang(str(msg.get("lang") or ""))
+            self._retitle_menus()
+            self._install_app_menu()
+            if self.console is not None:
+                self.console.set_title(i18n.app_name())
+            self.push_console(force=True)
         elif action == "start":
             if not self.recorder:
                 key = str(msg.get("key") or "auto")
                 meeting = None if key == "auto" else self._console_meeting(key)
                 if key != "auto" and meeting is None:
-                    self._toast = "고른 미팅을 찾지 못했어요. 다시 골라 주세요."
+                    self._toast = t(
+                        "고른 미팅을 찾지 못했어요. 다시 골라 주세요.",
+                        "Could not find that meeting. Select it again.",
+                    )
                 else:
                     mode = str(msg.get("mode") or self._console_mode)
                     self.start_recording(meeting=meeting, mode=mode if mode in prefs.MODES else None)
@@ -1009,14 +1116,17 @@ class MeetingRecorderApp(rumps.App):
                 attendees = prefs.parse_emails(str(msg.get("attendees") or ""))
                 m = prefs.add_meeting(title, attendees)
                 self._select_key = f"con:{m['id']}"
-                self._toast = f"'{title}' 미팅을 만들었어요"
+                self._toast = t(f"'{title}' 미팅을 만들었어요", f"Created meeting '{title}'")
         elif action == "set_audio":
             kind, uid = str(msg.get("kind") or ""), str(msg.get("uid") or "")
             dev = next((d for d in self._audio_devices() if d["uid"] == uid), None)
             if dev and kind in ("input", "output"):
                 prefs.set_audio_choice(kind, uid, dev["name"], self._console_mode)
                 if self.recorder:
-                    self._toast = "녹음 중에는 바뀌지 않아요. 다음 녹음부터 이 기기를 써요."
+                    self._toast = t(
+                        "녹음 중에는 바뀌지 않아요. 다음 녹음부터 이 기기를 써요.",
+                        "This cannot change while recording. The next recording will use this device.",
+                    )
         elif action == "set_mode":
             mode = str(msg.get("mode") or "")
             if mode in prefs.MODES and not self.recorder:
@@ -1039,10 +1149,15 @@ class MeetingRecorderApp(rumps.App):
             email = str(msg.get("email") or "").strip().lower()
             if action == "add_recipient" and email.startswith("#"):  # '#채널 a@x, b@y' → 그룹 저장
                 g = prefs.add_group_text(email)
-                self._toast = f"{g['name']} 그룹 저장 ({len(g['emails'])}명)" if g \
-                    else "'#채널이름' 뒤에 메일 주소들을 붙여 넣어 주세요"
+                self._toast = t(
+                    f"{g['name']} 그룹 저장 ({len(g['emails'])}명)",
+                    f"Saved {g['name']} group ({len(g['emails'])} people)",
+                ) if g else t(
+                    "'#채널이름' 뒤에 메일 주소들을 붙여 넣어 주세요",
+                    "Paste email addresses after '#channel-name'",
+                )
             elif not prefs.is_recipient(email):
-                self._toast = "메일 주소 형식이 아니에요"
+                self._toast = t("메일 주소 형식이 아니에요", "That is not a valid email address")
             else:
                 prefs.add_recipient(email)
                 on = bool(msg.get("on", True)) if action == "toggle_recipient" else True
@@ -1052,7 +1167,7 @@ class MeetingRecorderApp(rumps.App):
                     cur = self._default_recipients()
                 cur = [e for e in cur if e != email] + ([email] if on else [])
                 if not cur:
-                    self._toast = "받는 메일은 하나 이상 골라야 해요"
+                    self._toast = t("받는 메일은 하나 이상 골라야 해요", "Select at least one recipient")
                 elif self.recorder and self.job:
                     self.job.data["recipients"] = cur
                     self.job.save()
@@ -1061,9 +1176,12 @@ class MeetingRecorderApp(rumps.App):
         elif action == "set_team_email":
             email = str(msg.get("email") or "").strip().lower()
             if prefs.set_team_email(email):
-                self._toast = f"외부 미팅 전사문을 {email}에도 보내요" if email else "팀 계정 발송을 껐어요"
+                self._toast = (
+                    t(f"외부 미팅 전사문을 {email}에도 보내요", f"External meeting transcripts will also go to {email}")
+                    if email else t("팀 계정 발송을 껐어요", "Disabled delivery to the team account")
+                )
             else:
-                self._toast = "메일 주소 형식이 아니에요"
+                self._toast = t("메일 주소 형식이 아니에요", "That is not a valid email address")
         elif action == "set_team_enabled":
             prefs.set_team_enabled(bool(msg.get("on")))
         elif action == "set_live":
@@ -1088,7 +1206,7 @@ class MeetingRecorderApp(rumps.App):
                     board = NSPasteboard.generalPasteboard()
                     board.clearContents()
                     board.setString_forType_(url, NSPasteboardTypeString)
-                    self._toast = "주소를 복사했어요"
+                    self._toast = t("주소를 복사했어요", "Copied address")
         elif action == "set_team_for_recording":  # 이번 미팅만 팀 계정에 보내거나 빼기
             if self.recorder and self.job:
                 self.job.data["send_team"] = bool(msg.get("on"))
@@ -1106,7 +1224,10 @@ class MeetingRecorderApp(rumps.App):
         elif action == "connect_calendar":
             if maccal.status() in ("denied", "restricted", "write_only"):
                 subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"])
-                self._toast = "시스템 설정에서 '미팅 녹취'의 캘린더 접근을 '전체 접근'으로 켜 주세요."
+                self._toast = t(
+                    "시스템 설정에서 '미팅 녹취'의 캘린더 접근을 '전체 접근'으로 켜 주세요.",
+                    "In System Settings → Privacy & Security → Calendars, give Meeting Recorder full access.",
+                )
             else:
                 maccal.request_access(lambda ok: AppHelper.callAfter(self._refresh_events))
         elif action == "open_path":
@@ -1153,7 +1274,7 @@ class MeetingRecorderApp(rumps.App):
         try:
             from meetrec.live import LiveSession
 
-            title = (self.job.data.get("meeting") or {}).get("title") or "미팅"
+            title = (self.job.data.get("meeting") or {}).get("title") or t("미팅", "Meeting")
             session = LiveSession(
                 self.job.dir,
                 self.job.file(PCM),
@@ -1167,8 +1288,10 @@ class MeetingRecorderApp(rumps.App):
         except Exception as e:
             self.live = None
             log.exception("실시간 번역 시작 실패")
-            self._toast = "실시간 번역을 시작하지 못했어요"
-            notify("미팅 녹취", f"실시간 번역을 시작하지 못했습니다: {e}")
+            self._toast = t("실시간 번역을 시작하지 못했어요", "Could not start live translation")
+            notify(i18n.app_name(), t(
+                f"실시간 번역을 시작하지 못했습니다: {e}", f"Could not start live translation: {e}"
+            ))
 
     def _stop_live_session(self) -> None:
         session = self.live
@@ -1242,7 +1365,10 @@ class MeetingRecorderApp(rumps.App):
                 info = audiodev.prepare_output(target, main=(listen or {}).get("uid", ""), activate=True)
             except audiodev.AudioDevError as e:
                 log.warning("다중 출력 기기 준비 실패: %s", e)
-                notify("미팅 녹취", f"{e} 상대방 소리가 녹음되지 않을 수 있어요.")
+                notify(i18n.app_name(), t(
+                    f"{e} 상대방 소리가 녹음되지 않을 수 있어요.",
+                    f"{e} The other side may not be recorded.",
+                ))
                 return
             self.prev_output = before or info["main_uid"]
             self.prev_output_name = before_name or info["main_name"]
@@ -1253,7 +1379,11 @@ class MeetingRecorderApp(rumps.App):
             return
         # 기기를 직접 만들어 쓰는 경우: 만들어 둔 다중 출력 기기로 전환만 한다.
         if not output_switch.available():
-            notify("미팅 녹취", "SwitchAudioSource가 없어 출력 기기를 자동 전환하지 못했습니다 (brew install switchaudio-osx).")
+            notify(i18n.app_name(), t(
+                "SwitchAudioSource가 없어 출력 기기를 자동 전환하지 못했습니다 (brew install switchaudio-osx).",
+                "Could not switch the audio output automatically because SwitchAudioSource is missing "
+                "(brew install switchaudio-osx).",
+            ))
             return
         prev = output_switch.current_output()
         if prev and prev != target:
@@ -1261,7 +1391,10 @@ class MeetingRecorderApp(rumps.App):
                 self.prev_output = self.prev_output_name = prev
                 log.info("출력 기기 전환: %s → %s", prev, target)
             else:
-                notify("미팅 녹취", f"출력 기기 '{target}'로 전환하지 못했습니다. 상대방 소리가 녹음되지 않을 수 있어요.")
+                notify(i18n.app_name(), t(
+                    f"출력 기기 '{target}'로 전환하지 못했습니다. 상대방 소리가 녹음되지 않을 수 있어요.",
+                    f"Could not switch to audio output '{target}'. The other side may not be recorded.",
+                ))
 
     def _restore_output(self) -> None:
         if self.prev_output:
@@ -1273,9 +1406,12 @@ class MeetingRecorderApp(rumps.App):
         """녹음 시작. meeting을 주면(콘솔에서 고른 일정·미팅) 캘린더 조회와 이름 묻기를 건너뛴다."""
         if not self._check_mic_permission(prompt=True):
             if dialogs.confirm(
-                "마이크 권한이 꺼져 있습니다",
-                "시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 '미팅 녹취(MeetingRecorder)'를 켜 주세요.",
-                ok="설정 열기",
+                t("마이크 권한이 꺼져 있습니다", "Microphone access is off"),
+                t(
+                    "시스템 설정 → 개인정보 보호 및 보안 → 마이크에서 '미팅 녹취(MeetingRecorder)'를 켜 주세요.",
+                    "In System Settings → Privacy & Security → Microphone, enable Meeting Recorder.",
+                ),
+                ok=t("설정 열기", "Open Settings"),
             ):
                 subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
             return
@@ -1285,7 +1421,7 @@ class MeetingRecorderApp(rumps.App):
         prefs.set_last_mode(mode)
         audio = self._resolve_audio(fresh=True, mode=mode)
         for note in audio["notes"]:
-            notify("미팅 녹취", note)
+            notify(i18n.app_name(), note)
         capture = self._capture_mode(cfg)
         if capture == "tap":
             # BlackHole 없이: 출력 기기를 건드리지 않고 '맥에서 나는 소리 + 마이크'를 녹음
@@ -1298,14 +1434,20 @@ class MeetingRecorderApp(rumps.App):
             except Exception as e:
                 log.exception("녹음 시작 실패")
                 job.delete()
-                dialogs.info("녹음을 시작할 수 없습니다", f"{e}")
+                dialogs.info(t("녹음을 시작할 수 없습니다", "Cannot start recording"), f"{e}")
                 return
         else:
             try:
                 input_info = self._ensure_input(cfg, audio["input"])
             except audiodev.AudioDevError as e:
                 log.warning("통합 기기 준비 실패: %s", e)
-                dialogs.info("녹음용 오디오 기기를 준비하지 못했습니다", f"{e}\n\ndocs/1_BlackHole_설정.md를 확인해 주세요.")
+                dialogs.info(
+                    t("녹음용 오디오 기기를 준비하지 못했습니다", "Could not prepare the recording device"),
+                    t(
+                        f"{e}\n\ndocs/1_BlackHole_설정.md를 확인해 주세요.",
+                        f"{e}\n\nSee docs/1_BlackHole_설정.md.",  # i18n: keep
+                    ),
+                )
                 return
             job = Job.create()
             self._switch_output(cfg, audio["output"])
@@ -1319,7 +1461,13 @@ class MeetingRecorderApp(rumps.App):
                 log.exception("녹음 시작 실패")
                 self._restore_output()
                 job.delete()
-                dialogs.info("녹음을 시작할 수 없습니다", f"{e}\n\nBlackHole이 설치돼 있는지 확인해 주세요 (docs/1_BlackHole_설정.md).")
+                dialogs.info(
+                    t("녹음을 시작할 수 없습니다", "Cannot start recording"),
+                    t(
+                        f"{e}\n\nBlackHole이 설치돼 있는지 확인해 주세요 (docs/1_BlackHole_설정.md).",
+                        f"{e}\n\nMake sure BlackHole is installed (docs/1_BlackHole_설정.md).",  # i18n: keep
+                    ),
+                )
                 return
         job.data["recording"].update(
             started_at=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1345,7 +1493,7 @@ class MeetingRecorderApp(rumps.App):
         log.info("녹음 시작: %s → %s (%s 미팅, 마이크 %s)", meeting["title"] if meeting else "(일정 확인 중)",
                  ", ".join(job.data["recipients"]), callmode.MODE_LABEL.get(mode, mode), self._rec_audio.get("input") or "-")
         if meeting:
-            notify("녹음 중", meeting["title"])
+            notify(t("녹음 중", "Recording"), meeting["title"])
         else:
             threading.Thread(target=self._lookup_meeting, args=(job, cfg), daemon=True).start()
         self.push_console()
@@ -1369,7 +1517,10 @@ class MeetingRecorderApp(rumps.App):
 
     def _resolve_meeting(self, job: Job, events: list | None, err: str | None):
         if err:
-            notify("미팅 녹취", f"캘린더를 확인하지 못했습니다: {err[:100]}")
+            notify(i18n.app_name(), t(
+                f"캘린더를 확인하지 못했습니다: {err[:100]}",
+                f"Could not check the calendar: {err[:100]}",
+            ))
         meeting = None
         if events:
             if len(events) == 1:
@@ -1379,7 +1530,7 @@ class MeetingRecorderApp(rumps.App):
                 meeting = events[idx] if idx is not None else None
         if meeting is None:
             started = datetime.fromisoformat(job.data["recording"]["started_at"])
-            name = dialogs.ask_meeting_name(f"미팅 {started:%H:%M}")
+            name = dialogs.ask_meeting_name(t(f"미팅 {started:%H:%M}", f"Meeting {started:%H:%M}"))
             if name is None:
                 self._discard(job)
                 return
@@ -1391,7 +1542,7 @@ class MeetingRecorderApp(rumps.App):
             job.set_status("recorded")
             self.worker.wake()
         elif self.job is job:
-            notify("녹음 중", meeting["title"])
+            notify(t("녹음 중", "Recording"), meeting["title"])
         self.refresh()
 
     def _discard(self, job: Job):
@@ -1407,7 +1558,7 @@ class MeetingRecorderApp(rumps.App):
             self._rec_listen_uid = None
         job.delete()
         log.info("녹음 취소: %s", job.id)
-        notify("미팅 녹취", "녹음을 취소하고 파일을 지웠습니다.")
+        notify(i18n.app_name(), t("녹음을 취소하고 파일을 지웠습니다.", "Recording canceled and file deleted."))
         self.refresh()
 
     def stop_recording(self, reason: str = ""):
@@ -1423,7 +1574,7 @@ class MeetingRecorderApp(rumps.App):
             duration = rec.stop()
         except Exception as e:
             log.exception("녹음 종료 중 오류")
-            notify("미팅 녹취", f"녹음 저장 중 오류: {e}")
+            notify(i18n.app_name(), t(f"녹음 저장 중 오류: {e}", f"Error saving recording: {e}"))
             pcm = job.file(PCM)
             duration = (pcm.stat().st_size / 2 / rec.samplerate) if pcm.exists() else 0
         self._stop_live_session()
@@ -1434,7 +1585,10 @@ class MeetingRecorderApp(rumps.App):
         if duration < min_sec:
             job.delete()
             log.info("%d초 미만 녹음이라 발송하지 않고 삭제", int(min_sec))
-            notify("미팅 녹취", f"{int(min_sec)}초 미만 녹음이라 저장하지 않고 지웠어요.")
+            notify(i18n.app_name(), t(
+                f"{int(min_sec)}초 미만 녹음이라 저장하지 않고 지웠어요.",
+                f"Recording was shorter than {int(min_sec)} seconds, so it was deleted without saving.",
+            ))
             self.refresh()
             self.push_console()
             return
@@ -1452,7 +1606,11 @@ class MeetingRecorderApp(rumps.App):
         if job.data.get("meeting"):
             job.set_status("recorded")
             self.worker.wake()
-            notify("녹음 종료", f"{reason + ' — ' if reason else ''}{job.title} ({_fmt_elapsed(duration)}) 전사 후 메일로 보냅니다.")
+            prefix = f"{reason} — " if reason else ""
+            notify(t("녹음 종료", "Recording stopped"), t(
+                f"{prefix}{job.title} ({_fmt_elapsed(duration)}) 전사 후 메일로 보냅니다.",
+                f"{prefix}{job.title} ({_fmt_elapsed(duration)}) will be transcribed and emailed.",
+            ))
         else:
             job.set_status("awaiting_meeting")
         self.refresh()
@@ -1460,7 +1618,7 @@ class MeetingRecorderApp(rumps.App):
     # ------------------------------------------------------------------ 메뉴
     def on_retry(self, _):
         self.worker.retry_all_now()
-        notify("미팅 녹취", "대기 중인 작업을 다시 시도합니다.")
+        notify(i18n.app_name(), t("대기 중인 작업을 다시 시도합니다.", "Retrying waiting jobs."))
 
     def on_open_config(self, _):
         ensure_config_file()
@@ -1474,38 +1632,61 @@ class MeetingRecorderApp(rumps.App):
             try:
                 data = json.loads(open(path, encoding="utf-8").read())
             except Exception:
-                dialogs.info("파일을 읽을 수 없습니다", "Google Cloud 콘솔에서 받은 JSON 파일을 선택해 주세요.")
+                dialogs.info(
+                    t("파일을 읽을 수 없습니다", "Cannot read file"),
+                    t(
+                        "Google Cloud 콘솔에서 받은 JSON 파일을 선택해 주세요.",
+                        "Select the JSON file from the Google Cloud console.",
+                    ),
+                )
                 return
             if "installed" not in data:
                 dialogs.info(
-                    "OAuth 클라이언트 유형이 다릅니다",
-                    "애플리케이션 유형을 '데스크톱 앱'으로 만든 OAuth 클라이언트의 JSON 파일이 필요합니다.",
+                    t("OAuth 클라이언트 유형이 다릅니다", "Wrong OAuth client type"),
+                    t(
+                        "애플리케이션 유형을 '데스크톱 앱'으로 만든 OAuth 클라이언트의 JSON 파일이 필요합니다.",
+                        "Use an OAuth client JSON file whose application type is 'Desktop app'.",
+                    ),
                 )
                 return
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             shutil.copy(path, CREDENTIALS_PATH)
             os.chmod(CREDENTIALS_PATH, 0o600)
         elif TOKEN_PATH.exists():
-            if not dialogs.confirm("Google 계정 다시 연결", "기존 연결을 지우고 다시 승인할까요?", ok="다시 연결"):
+            if not dialogs.confirm(
+                t("Google 계정 다시 연결", "Reconnect Google account"),
+                t("기존 연결을 지우고 다시 승인할까요?", "Remove the existing connection and authorize again?"),
+                ok=t("다시 연결", "Reconnect"),
+            ):
                 return
             TOKEN_PATH.unlink(missing_ok=True)
-        notify("미팅 녹취", "브라우저에서 Google 계정을 선택하고 권한을 허용해 주세요.")
+        notify(i18n.app_name(), t(
+            "브라우저에서 Google 계정을 선택하고 권한을 허용해 주세요.",
+            "Select your Google account in the browser and allow access.",
+        ))
         threading.Thread(target=self._auth_flow, daemon=True).start()
 
     def _auth_flow(self):
         try:
             creds = get_credentials(interactive=True)
             email = my_address(gmail_service(creds))
-            notify("Google 계정 연결 완료", email)
+            notify(t("Google 계정 연결 완료", "Google account connected"), email)
             self.worker.retry_all_now()
         except Exception as e:
             log.exception("Google 연결 실패")
-            notify("Google 계정 연결 실패", str(e)[:150])
+            notify(t("Google 계정 연결 실패", "Google account connection failed"), str(e)[:150])
         AppHelper.callAfter(self.refresh)
 
     def on_quit(self, _):
         if self.recorder:
-            if not dialogs.confirm("녹음 중입니다", "녹음을 저장하고 종료할까요? 다음 실행 때 이어서 처리합니다.", ok="저장 후 종료"):
+            if not dialogs.confirm(
+                t("녹음 중입니다", "Recording in progress"),
+                t(
+                    "녹음을 저장하고 종료할까요? 다음 실행 때 이어서 처리합니다.",
+                    "Save the recording and quit? Processing will resume next time.",
+                ),
+                ok=t("저장 후 종료", "Save and quit"),
+            ):
                 return
             self.stop_recording()
         self.prepare_quit()
@@ -1518,7 +1699,10 @@ def _single_instance_lock():
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        notify("미팅 녹취", "이미 실행 중입니다. 메뉴바의 🎙 아이콘을 확인하세요.")
+        notify(i18n.app_name(), t(
+            "이미 실행 중입니다. 메뉴바의 🎙 아이콘을 확인하세요.",
+            "Already running. Check the 🎙 icon in the menu bar.",
+        ))
         sys.exit(0)
     return fh
 

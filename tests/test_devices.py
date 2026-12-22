@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from meetrec import devices
+from meetrec import devices, i18n
 
 MIC = {"uid": "BuiltInMicrophoneDevice", "name": "MacBook Air 마이크", "inputs": 1, "outputs": 0, "transport": "bltn", "aggregate": False}
 SPK = {"uid": "BuiltInSpeakerDevice", "name": "MacBook Air 스피커", "inputs": 0, "outputs": 2, "transport": "bltn", "aggregate": False}
@@ -44,3 +44,16 @@ def test_wired_headphones_preferred_over_speaker_for_fallback():
 def test_legacy_config_mic_used_when_nothing_chosen():
     yeti = {"uid": "yeti", "name": "Yeti Stereo Microphone", "inputs": 2, "outputs": 2, "transport": "usb ", "aggregate": False}
     assert devices.resolve([MIC, SPK, yeti], {}, legacy_mic="yeti")["input"] is yeti
+
+
+def test_display_name_translates_only_macos_korean_device_terms_in_english():
+    i18n.use("en")
+    try:
+        assert devices.display_name("MacBook Pro 마이크") == "MacBook Pro Microphone"
+        assert devices.display_name("MacBook Pro 스피커") == "MacBook Pro Speakers"
+        assert devices.display_name("외장 마이크") == "External Microphone"
+        assert devices.display_name("외장 헤드폰") == "External Headphones"
+        assert devices.display_name("심의 AirPods Pro") == "심의 AirPods Pro"
+    finally:
+        i18n.use("ko")
+    assert devices.display_name("외장 마이크") == "외장 마이크"
